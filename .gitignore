@@ -1,0 +1,36 @@
+# 本地运行环境与数据
+AstrBot/
+.venv/
+venv/
+data/
+plugin_data/
+*.log
+
+# Python 缓存与测试产物
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# 发布打包产物
+dist/
+build/
+*.zip
+
+# 密钥与本地配置
+.env
+.env.*
+*.key
+*.pem
+
+# 编辑器与系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 内部准备说明（不进入公开仓库）
+plugins/OPEN_SOURCE_PREP.md

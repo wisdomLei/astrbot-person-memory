@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>记忆星系</title>
+<link rel="icon" type="image/svg+xml" href="./icon.svg">
+<link rel="stylesheet" href="./assets/memory-galaxy.css">
+<style>
+  a.icon-btn { text-decoration: none; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage">
+    <div id="dust"><canvas id="dustCanvas"></canvas></div>
+    <div id="graph"></div>
+    <div class="vignette"></div>
+    <div class="focus-guide" id="focusGuide" aria-hidden="true">
+      <div class="fg-ring" id="fgRing2"><span>2 跳</span></div>
+      <div class="fg-ring" id="fgRing1"><span>1 跳</span></div>
+      <div class="fg-center"></div>
+    </div>
+    <div id="labels"></div>
+
+    <div id="chrome">
+      <header class="topbar glass">
+        <div class="brand">
+          <div class="mark"></div>
+          <div>
+            <div class="brand-title">记忆星系</div>
+            <div class="brand-sub">Memory Galaxy</div>
+          </div>
+        </div>
+        <div class="scope-picker" id="scopePicker">
+          <button class="scope-trigger" id="scopeTrigger" type="button" aria-haspopup="listbox"
+                  aria-expanded="false" title="选择群或会话">
+            <span class="scope-dot"></span>
+            <span class="scope-current" id="scopeCurrent">正在加载…</span>
+            <svg class="caret" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"></path></svg>
+          </button>
+          <div class="scope-pop glass" id="scopePop">
+            <label class="scope-search">
+              <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.2-3.2"></path></svg>
+              <input id="scopeFilter" type="search" autocomplete="off" placeholder="搜索群 / 会话名或 ID…">
+            </label>
+            <div class="scope-list" id="scopeList" role="listbox" aria-label="记忆群列表"></div>
+            <div class="scope-foot" id="scopeFoot"></div>
+          </div>
+        </div>
+        <nav class="views" id="viewTabs">
+          <button class="view-tab active" data-view="galaxy" type="button">星系</button>
+          <button class="view-tab" data-view="focus" type="button">聚焦</button>
+          <button class="view-tab" data-view="timeline" type="button">时间线</button>
+          <button class="view-tab" data-view="health" type="button">健康</button>
+        </nav>
+        <div class="top-actions">
+          <label class="search">
+            <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.2-3.2"></path></svg>
+            <input id="searchInput" type="search" autocomplete="off" placeholder="搜索名字 / 摘要 / 标签…">
+            <span id="searchHits"></span>
+          </label>
+          <button class="icon-btn mode-btn" id="modeBtn" type="button" title="切换平面 / 立体布局"
+                  aria-pressed="false">3D</button>
+          <button class="icon-btn" id="orbitBtn" type="button" title="自转：关" aria-pressed="false">
+            <svg viewBox="0 0 24 24"><path d="M20.4 12a8.4 8.4 0 1 1-2.5-6"></path><path d="M20.5 4.5v4.2h-4.2"></path></svg>
+          </button>
+          <button class="icon-btn" id="resetBtn" type="button" title="重置视角">
+            <svg viewBox="0 0 24 24"><path d="M4 11a8 8 0 1 1 2.4 5.7"></path><path d="M4 5v6h6"></path></svg>
+          </button>
+          <button class="icon-btn" id="themeBtn" type="button" title="切换深浅色">
+            <svg viewBox="0 0 24 24"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a6.6 6.6 0 0 0 9.8 9.8Z"></path></svg>
+          </button>
+          <a class="icon-btn" href="./index.html" title="返回记忆管理">
+            <svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"></path></svg>
+          </a>
+        </div>
+      </header>
+      <div class="subbar glass">
+        <div class="type-filters" id="typeFilters"></div>
+        <div class="breadcrumb" id="breadcrumb"></div>
+        <div class="stat-strip" id="statStrip"></div>
+      </div>
+    </div>
+
+    <aside class="drawer glass" id="drawer">
+      <div class="drawer-head" id="drawerHead"></div>
+      <div class="drawer-scroll" id="drawerScroll">
+        <div class="drawer-empty">
+          <div class="orb"></div>
+          <div>
+            <strong>从一颗星开始</strong>
+            <p>拖拽旋转星系，滚轮缩放。悬停查看一跳邻域，点击任意节点打开记忆档案。</p>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <aside class="queue glass" id="healthPanel">
+      <div class="queue-head">
+        <div class="eyebrow">Health · Review Queue</div>
+        <h2>审核队列</h2>
+        <p>正在读取待审核项…</p>
+      </div>
+      <div class="queue-list" id="queueList"></div>
+    </aside>
+
+    <div class="timeline glass" id="timelinePanel">
+      <button class="play-btn" id="playBtn" type="button" title="播放记忆生长">
+        <svg viewBox="0 0 24 24" id="playIcon"><path d="M8 5v14l11-7z"></path></svg>
+      </button>
+      <div class="tl-main">
+        <div class="tl-top">
+          <span class="tl-label">Timeline · Z 轴 = 日期</span>
+          <span class="tl-date" id="tlDate"></span>
+        </div>
+        <div class="tl-track">
+          <span class="tl-end" id="tlStart"></span>
+          <input class="tl-range" id="tlRange" type="range" min="0" max="1000" value="1000">
+          <span class="tl-end" id="tlEnd"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="legend glass" id="legend">
+      <div class="lg-title">图例</div>
+      <div id="legendBody"></div>
+      <div class="lg-foot"><span id="legendHint">悬停高亮 · 点击详情</span><span class="fps" id="fps">-- fps</span></div>
+    </div>
+
+    <div class="boot" id="boot">
+      <div class="boot-inner">
+        <div class="boot-ring"></div>
+        <div class="boot-text">正在点亮记忆星系</div>
+      </div>
+    </div>
+    <div class="pick-tip" id="pickTip" aria-hidden="true"></div>
+    <div class="pick-menu glass" id="pickMenu" role="dialog" aria-label="重叠目标"></div>
+    <div class="toast" id="toast"></div>
+  </div>
+</div>
+
+<script src="./assets/vendor/three.min.js"></script>
+<script src="./assets/vendor/3d-force-graph.min.js"></script>
+<script src="./assets/memory-galaxy.js"></script>
+</body>
+</html>

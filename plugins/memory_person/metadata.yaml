@@ -1,0 +1,16 @@
+name: memory_person
+author: alei
+version: "0.5.3"
+desc: 长期记忆：导入旧版 markdown 记忆库并只读检索；读取 message_archive 的全量消息归档、媒体 archive_path 与 scope_names 群名索引（兼容旧消息副本回退）；每日 04:00 离线抽取事实、合并档案、去重、关系边与证据复核；检索打分与提示词引导参考作者本人的 wx-bot，默认只给工具、可选按条数与字符预算注入；提供管理页与 3D 记忆星系（memory_search / memory_open 工具）。
+display_name: 记忆（归档消费 + 摘要 + 检索 + 管理页）
+short_desc: 读取消息归档、每日离线整理长期记忆，并提供管理页与记忆星系。
+astrbot_version: ">=4.30,<5"
+category: ai_context
+tags:
+  - memory
+  - rag
+views:
+  - name: memory
+    target: plugin_page
+    title: 记忆
+    icon: views/memory/icon.svg

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>记忆</title>
+<link rel="icon" type="image/svg+xml" href="./icon.svg">
+<link rel="stylesheet" href="./assets/memory-admin.css">
+</head>
+<body>
+<div class="page">
+  <header class="page-head">
+    <div>
+      <h1>记忆</h1>
+      <p class="sub">AI 分层记忆：每个会话独立作用域。只有开启的会话才向模型提供记忆工具。</p>
+    </div>
+    <div class="head-actions">
+      <a class="btn ghost" id="galaxyLink" href="./galaxy.html">打开记忆星系</a>
+      <span class="badge" id="roleBadge">读取中…</span>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="card scopes">
+      <div class="card-head">
+        <h2>会话作用域</h2>
+        <span class="muted" id="scopeCount"></span>
+      </div>
+      <div class="scope-list" id="scopeList"></div>
+      <form class="add-scope" id="addScopeForm">
+        <input id="addScopeInput" type="text" placeholder="手动添加 scope（unified_msg_origin）" autocomplete="off">
+        <button class="btn ghost" type="submit">添加并开启</button>
+      </form>
+    </aside>
+
+    <main class="card entries">
+      <div class="card-head">
+        <div>
+          <h2 id="scopeTitle">选择一个会话</h2>
+          <div class="muted" id="scopeMeta"></div>
+        </div>
+        <div class="toolbar">
+          <label class="search">
+            <input id="searchInput" type="search" placeholder="搜索名称、摘要、正文、标签" autocomplete="off">
+          </label>
+          <label class="check"><input type="checkbox" id="archivedToggle"> 包含已归档</label>
+          <button class="btn ghost" id="refreshBtn" type="button">刷新</button>
+        </div>
+      </div>
+      <div class="table-head" id="tableHead">
+        <span>条目</span><span class="col-updated">更新时间</span>
+      </div>
+      <div class="entry-list" id="entryList">
+        <p class="empty">从左侧选择一个会话查看记忆。</p>
+      </div>
+      <div class="pager" id="pager"></div>
+    </main>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="modal" hidden>
+  <div class="modal" role="dialog" aria-modal="true">
+    <h3 id="modalTitle"></h3>
+    <p id="modalText" class="modal-text"></p>
+    <textarea id="modalInput" rows="10" hidden></textarea>
+    <div class="modal-actions">
+      <button class="btn ghost" id="modalCancel" type="button">取消</button>
+      <button class="btn primary" id="modalOk" type="button">确定</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>

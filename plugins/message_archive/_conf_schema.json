@@ -1,0 +1,42 @@
+{
+  "capture_enabled": {
+    "type": "bool",
+    "description": "监听所有入站消息与机器人出站回复，按 scope/天写入 JSONL；默认永久保留，不自动删除",
+    "default": true
+  },
+  "data_dir": {
+    "type": "string",
+    "description": "归档根目录（messages/、media/、forward_records/ 都在其下）；留空使用插件数据目录，相对路径相对于插件数据目录",
+    "default": ""
+  },
+  "media_archive_enabled": {
+    "type": "bool",
+    "description": "采集时把消息链里的媒体文件（图片/语音/视频/文件）按内容 sha256 复制进归档 media/ 目录；同内容去重，失败不影响消息采集",
+    "default": true
+  },
+  "media_max_mb": {
+    "type": "int",
+    "description": "单个媒体文件入库大小上限（MiB），超过则跳过入库并记录 WARNING",
+    "default": 50,
+    "slider": {
+      "min": 1,
+      "max": 1024,
+      "step": 1
+    }
+  },
+  "retention_days": {
+    "type": "int",
+    "description": "保留天数；0 = 永久保留（默认）。大于 0 时管理员可通过 /archive_prune 或 CLI 清理超过天数的消息与未引用媒体",
+    "default": 0,
+    "slider": {
+      "min": 0,
+      "max": 3650,
+      "step": 1
+    }
+  },
+  "retention_auto": {
+    "type": "bool",
+    "description": "retention_days 大于 0 时是否每天自动执行一次清理（默认关闭，仅手动命令/CLI）",
+    "default": false
+  }
+}

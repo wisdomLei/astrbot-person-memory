@@ -1,0 +1,190 @@
+# AstrBot 消息归档与长期记忆插件
+
+本仓库包含两个配套的 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 插件：
+
+- **[`message_archive`](plugins/message_archive/README.md)**（0.2.1）：全量消息、媒体文件与合并转发索引归档。
+  监听所有入站消息（含非唤醒群消息、撤回等事件）与机器人出站回复，按会话/天落盘为 JSONL，
+  媒体按 sha256 去重归档。只落盘，不调用 LLM。
+- **[`memory_person`](plugins/memory_person/README.md)**（0.5.3）：长期记忆。读取 `message_archive`
+  的归档目录，每天离线抽取事实、合并实体档案、去重、关系边与证据复核；提供按会话隔离的
+  `memory_search` / `memory_open` 工具、Dashboard 管理页与 3D 记忆星系。
+
+> **隐私与数据提示（重要）**
+>
+> - `message_archive` 会把**所有群聊/私聊消息和本地可读的媒体文件以明文**保存在 AstrBot 的
+>   `plugin_data` 目录下；默认**永久保留**，不会自动删除。请自行限制目录权限、做好备份与清理。
+> - `memory_person` 的每日摘要会把当天消息发送给**你配置的 LLM provider**；摘要结果与记忆库
+>   同样以明文 markdown 存在本地。
+> - 归档与记忆数据默认位于 `AstrBot/data/plugin_data/message_archive/` 与
+>   `AstrBot/data/plugin_data/memory_person/`（可用插件配置的 `data_dir` 覆盖）。请勿把
+>   这些数据目录提交到任何代码仓库；仓库的 `.gitignore` 已忽略常见数据/缓存路径。
+> - 两个插件默认不联网（除调用你配置的 LLM 与加载本地页面资源外），不存密钥、不上传数据。
+
+## 功能概览
+
+### message_archive
+
+- 全量入站/出站消息归档为按天 JSONL；保留文本、发送者、消息 ID、@ 状态、组件类型、群名、
+  撤回等事件元数据。
+- 媒体（图片/语音/视频/文件）按内容 sha256 去重复制到 `media/`，记录 `archive_path`、
+  `archive_sha256`、`archive_size`；不下载远端 URL。
+- 维护 `scope_names.json` 群名索引；支持旧 `memory_person` 消息副本与旧 `forward_records`
+  转发索引的幂等迁移。
+- 提供只读查询参考实现、一致性校验、可选的保留策略清理（默认永久保留）和只读 Dashboard 管理页。
+- 管理命令：`/archive_status`、`/archive_check`、`/archive_prune [天数] [--apply]`。
+
+### memory_person
+
+- `memory_search`、`memory_open`（别名 `memory_get`）只读 LLM 工具；scope 由当前事件解析，
+  跨会话严格隔离，模型不能自行指定 scope。
+- 每日摘要（默认 04:00，可配置）：抽取原子事实 → 实体消解 → 合并档案 → 去重 → 写记忆点 →
+  关系边 → 证据复核；合并/去重前自动备份，可用 `/memory_undo` 撤销。
+- 检索打分与提示词引导参考作者本人项目 `wx-bot`；默认只提供工具与系统提示引导，不注入条目，
+  可通过 `inject_count` / `inject_budget_chars` 开启受限注入。
+- Dashboard 管理页：scope 开关、搜索、正文编辑、归档/恢复、永久删除、修订回滚、合并、复核。
+- 3D 记忆星系：three.js + 3d-force-graph 本地 vendor，支持星系/聚焦/时间线/健康视图；
+  scope 标签优先使用 `message_archive` 的 `scope_names.json` 群名。
+- 旧版 markdown 记忆库导入器（含批量会话映射工具）。
+- 管理命令：`/memory_digest [YYYY-MM-DD] [--force]`、`/memory_undo`。
+
+## 架构：两个插件通过文件目录耦合
+
+两者**刻意不做跨插件 import**，而是通过稳定的归档目录与 JSONL/JSON 字段约定协作，建议配套安装。
+`memory_person` 0.5.x 已不再采集消息，所有消息与媒体由 `message_archive` 写入。
+
+### 数据布局
+
+`message_archive` 数据目录（记为 `<archive_data>`，默认
+`AstrBot/data/plugin_data/message_archive/`，可由其配置 `data_dir` 覆盖）：
+
+```text
+<archive_data>/messages/<hex(scope)>/<YYYY-MM-DD>.jsonl   # 消息记录（只读契约）
+<archive_data>/media/<sha 前两位>/<sha256><ext>           # 媒体文件（内容寻址）
+<archive_data>/scope_names.json                           # scope → 群名索引
+<archive_data>/forward_records/<hex(scope)>.json          # 合并转发索引约定
+```
+
+- `scope` 是 AstrBot 的 `unified_msg_origin`（`platform:message_type:session_id`），目录名是
+  UTF-8 hex；日期按宿主本地时区的自然日切分。
+- 消息每行一条 JSON，字段包含 `at`、`ts`、`day`、`scope`、`sender_id`、`sender_name`、
+  `message_id`、`text`、`direction`、`at_bot`、`types`，以及 `attachments`、可选 `group_name`、
+  `extra`。完整字段契约见 [`plugins/message_archive/README.md`](plugins/message_archive/README.md)。
+- `attachments[i].archive_path` 是归档内媒体的绝对路径；旧记录没有该字段或为空串时，
+  读取方回退组件原 `path`（仅兼容，不保证仍存在）。
+- `scope_names.json` 为 `scope -> {"name": "...", "updated_at": "..."}`；索引缺失/坏 JSON 时
+  读取方回退“群 <短id>”/私聊短 id。
+- `forward_records/` 供合并转发索引使用（格式 `{"version":1,"scope":...,"entries":{...}}`），
+  由 `message_archive` 代管并兼容迁移旧目录；`memory_person` 保持目录约定兼容。
+
+### memory_person 的目录解析与覆盖
+
+1. 归档数据根目录 `<archive_data>`：默认由 `StarTools.get_data_dir("message_archive")` 推导，
+   并跟随 `message_archive` 配置中的 `data_dir` 覆盖（读取
+   `AstrBot/data/config/message_archive_config.json`，相对路径相对其插件数据目录）。
+   编程调用 `load_settings(..., archive_data_dir=...)` 或管理接口的 `archive_data_dir`
+   参数可显式覆盖。
+2. 消息目录：显式配置 `memory_person.messages_dir` 时**只读该目录、不回退**；留空时读取
+   `<archive_data>/messages`。
+3. 归档读不到时的旧目录回退（逐天回退）：
+   `<memory_person data_dir>/messages`、`<plugin_data>/memory/messages`、
+   `<plugin_data>/messages`。旧消息由 `message_archive` 启动时幂等迁移，即使尚未迁移或启动
+   顺序不同，`memory_person` 也能读到历史记录。
+4. 群名索引读取 `<archive_data>/scope_names.json`（显式 `archive_data_dir` 优先），不写该文件。
+
+### 兼容版本表
+
+| `memory_person` | `message_archive` | 说明 |
+| --- | --- | --- |
+| 0.5.3 | 0.2.1 | 当前配套版本：读取 `messages/`、媒体 `archive_path`、`scope_names.json`、兼容 `forward_records` 目录约定 |
+| 0.5.0–0.5.2 | 0.2.0 | 消息采集已迁到 `message_archive`；无 `group_name` / `scope_names.json` 时回退短 id |
+| ≤0.4.x | — | 旧版 `memory_person` 自带消息采集；升级后由 `message_archive` 迁移旧消息副本 |
+
+## 安装
+
+要求：**AstrBot >=4.30,<5**（已在 4.30.4 上验证）；Python 3.11+。运行时不依赖额外第三方 Python 包
+（仅使用标准库与 AstrBot 公开 API）。
+
+方式一：复制目录
+
+```text
+AstrBot/data/plugins/
+├── memory_person/      # 复制本仓库 plugins/memory_person
+└── message_archive/    # 复制本仓库 plugins/message_archive
+```
+
+方式二：上传 zip（可用 `python tools/build_release_zips.py` 生成到 `dist/`）
+在 AstrBot WebUI「插件」页上传两个插件 zip，然后重载。
+
+启用步骤：
+
+1. 重启 AstrBot，或在 WebUI「插件」页重载插件。
+2. 确认 AstrBot 配置 `data/cmd_config.json` 的 `plugin_set` 允许这两个插件生效：
+   `["*"]`（AstrBot 默认，表示使用所有可用插件）即可；若使用白名单，加入
+   `"memory_person"` 与 `"message_archive"`。
+3. 在 WebUI 打开两个插件的配置页按需调整参数（`message_archive` 默认即开启采集与媒体归档；
+   `memory_person` 默认启用每日摘要，摘要模型可填 `digest_provider_id`，留空按宿主默认解析）。
+4. 首次使用时，为非 `legacy:` 的已有记忆会话自动开启摘要；新出现的会话默认不摘要，
+   需在记忆管理页或 `scope_enabled` 中开启。
+
+配置项完整列表见各插件 README：
+[`memory_person` 配置](plugins/memory_person/README.md#配置项) /
+[`message_archive` 配置](plugins/message_archive/README.md#安装与配置)。
+
+## 页面与使用
+
+- **消息归档管理页**（`message_archive` 插件页「消息归档」）：概览统计、会话列表、按天浏览
+  （默认最新在前）、全文过滤、按消息 ID 查找、附件预览/下载、单日导出（管理员）。
+- **记忆管理页**（`memory_person` 插件页「记忆」）：scope 列表与开关、搜索、条目正文编辑、
+  归档/恢复、永久删除、修订回滚、合并与复核。
+- **记忆星系**（记忆管理页右上角「打开记忆星系」）：3D 力导向图展示会话、类型、实体与记忆点，
+  支持搜索、类型过滤、聚焦/时间线/健康视图、节点详情抽屉与审核队列；scope 名称优先显示归档
+  群名索引中的真实群名（旧会话/缺失索引回退短 id）。页面资源完全本地化（`assets/vendor/`），
+  不依赖公网。
+- 以上页面以 AstrBot Dashboard 登录态鉴权；写操作仅 Dashboard 管理员（当前登录名等于
+  `dashboard.username`）。
+
+## 测试与 CI
+
+在仓库根目录运行（需要 `pytest`；可选安装 AstrBot 源码以启用插件加载相关用例）：
+
+```powershell
+# 无 AstrBot 源码：插件加载相关用例自动跳过
+python -m pytest plugins/memory_person/tests plugins/message_archive/tests -q
+
+# 指定 AstrBot 源码目录（4.30.4 已验证）
+$env:ASTRBOT_SOURCE_ROOT = "C:\path\to\AstrBot"
+python -m pytest plugins/memory_person/tests plugins/message_archive/tests -q
+```
+
+也可分别执行 `pytest plugins/memory_person/tests` 与 `pytest plugins/message_archive/tests`。
+测试数据全部为合成值（如 `123@chatroom`、`wxid_sender`、`example.invalid`），不包含真实账号、
+群号、昵称或消息。
+
+泄露扫描：
+
+```powershell
+python tools/check_no_leaks.py --all
+```
+
+CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）使用公开 GitHub Actions 在
+Python 3.11 / 3.12 上运行两套 pytest 与泄露扫描，不依赖任何私有资源。
+
+## 已知限制
+
+- **耦合**：两个插件通过文件目录/字段契约协作，版本不匹配或手动改动归档格式可能导致读取失败；
+  当前配套版本为 `memory_person 0.5.3` ↔ `message_archive 0.2.1`。
+- **平台版本**：仅支持 AstrBot `>=4.30,<5`，并依赖其插件页 Web API、事件钩子与 LLM 工具接口。
+- **星系的 3D 依赖**：记忆星系依赖仓库内 vendor 的 three.js / 3d-force-graph（约 1.4 MB），
+  不联网加载 CDN；星系页保留原生 `window.confirm/prompt`，在 Dashboard 沙箱 iframe 中可能不可用，
+  批量编辑/删除请使用记忆管理页。
+- **明文与保留**：归档与记忆默认明文、永久保留；保留策略默认只演练，需显式 `--apply` 才删除。
+- **LLM 成本与隐私**：每日摘要会按天把消息发送给你配置的 LLM provider；不做向量检索/embedding。
+- **不处理 AstrBot 内置 `platform_message_history`**；跨平台/旧会话映射需人工配置 `scope_map`。
+
+## 许可证与致谢
+
+- 本项目以 **GNU AGPL-3.0** 发布，全文见 [LICENSE](LICENSE)。
+- 第三方组件与许可证（three.js、3d-force-graph 等）见 [THIRD_PARTY.md](THIRD_PARTY.md)。
+- 感谢 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 提供插件平台。
+- `memory_person` 的部分交互设计、提示词与评分常量移植自作者本人的私有项目 `wx-bot`。
+- 记忆星系的交互思路受 3d-memory-sea（MIT）与 LivingMemory 启发；本仓库不包含其代码或资源。

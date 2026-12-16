@@ -1,0 +1,10 @@
+# 合成测试标识符白名单（每日一个精确 token）
+wxid_sender
+wxid_bot
+wxid_member
+wxid_other
+wxid_friend
+wxid_owner
+wxid_zhangsan
+wxid_abc123
+wxid_xxx

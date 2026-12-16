@@ -1,0 +1,2 @@
+# 运行时无第三方依赖：只使用 Python 标准库与 AstrBot 公开 API。
+# 测试依赖见 README（pytest，可选）。

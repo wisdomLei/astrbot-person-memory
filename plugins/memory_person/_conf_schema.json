@@ -1,0 +1,217 @@
+{
+  "enabled": {
+    "type": "bool",
+    "description": "启用记忆插件（关闭后工具返回“未启用”，不读任何文件）",
+    "default": true
+  },
+  "data_dir": {
+    "type": "string",
+    "description": "记忆库根目录（store root）。留空使用插件数据目录下的 memory/；相对路径相对于插件数据目录",
+    "default": ""
+  },
+  "scope_map": {
+    "type": "dict",
+    "description": "旧会话 ID → AstrBot unified_msg_origin 的映射（导入时使用）",
+    "default": {}
+  },
+  "scope_map_file": {
+    "type": "string",
+    "description": "conversation-map.json 路径（数组，元素含 oldConversationId / newConversationId）；与 scope_map 合并，scope_map 优先",
+    "default": ""
+  },
+  "unmapped_policy": {
+    "type": "string",
+    "description": "未映射旧会话的处理方式",
+    "default": "legacy",
+    "options": [
+      "legacy",
+      "keep",
+      "skip"
+    ],
+    "labels": [
+      "映射到 legacy:<旧ID> 只读 scope",
+      "保留旧会话 ID",
+      "跳过不导入"
+    ]
+  },
+  "max_results": {
+    "type": "int",
+    "description": "单次检索默认返回条数（1-20）",
+    "default": 8,
+    "slider": {
+      "min": 1,
+      "max": 20,
+      "step": 1
+    }
+  },
+  "max_result_bytes": {
+    "type": "int",
+    "description": "memory_search 单次响应字节上限（含信封）",
+    "default": 4096,
+    "slider": {
+      "min": 512,
+      "max": 16384,
+      "step": 512
+    }
+  },
+  "inject_count": {
+    "type": "int",
+    "description": "每轮自动注入的记忆条数；0 = 参考作者本人的 wx-bot 设计，只提供 memory_search / memory_open 工具和提示词引导（默认 0）",
+    "default": 0,
+    "slider": {
+      "min": 0,
+      "max": 5,
+      "step": 1
+    }
+  },
+  "inject_budget_chars": {
+    "type": "int",
+    "description": "每轮自动注入的字符预算；超过预算的条目会被整条截断，不会撑爆上下文",
+    "default": 800,
+    "slider": {
+      "min": 0,
+      "max": 4000,
+      "step": 100
+    }
+  },
+  "guidance_enabled": {
+    "type": "bool",
+    "description": "启用记忆系统提示引导（告诉模型何时检索记忆、如何对待检索结果），只追加不覆盖人格设定",
+    "default": true
+  },
+  "allowed_scopes": {
+    "type": "list",
+    "description": "允许查询的 scope 白名单（unified_msg_origin）；留空表示所有已导入 scope",
+    "default": []
+  },
+  "capture_enabled": {
+    "type": "bool",
+    "description": "已停用（保留兼容）：消息自采已迁移到独立插件 message_archive，memory_person 不再采集消息",
+    "default": false
+  },
+  "messages_dir": {
+    "type": "string",
+    "description": "消息归档根目录覆盖；留空使用 message_archive 的 messages/，读不到时回退旧 plugin_data/memory_person/memory/messages 与 .../messages；相对路径相对于插件数据目录",
+    "default": ""
+  },
+  "digest_enabled": {
+    "type": "bool",
+    "description": "每日离线摘要（抽事实 → 合并档案 → 去重 → 关系边 → 证据复核）",
+    "default": true
+  },
+  "digest_hour": {
+    "type": "int",
+    "description": "每日摘要开始时间（小时，宿主本地时区或 digest_timezone）",
+    "default": 4,
+    "slider": {
+      "min": 0,
+      "max": 23,
+      "step": 1
+    }
+  },
+  "digest_minute": {
+    "type": "int",
+    "description": "每日摘要开始时间（分钟）",
+    "default": 0,
+    "slider": {
+      "min": 0,
+      "max": 59,
+      "step": 1
+    }
+  },
+  "digest_timezone": {
+    "type": "string",
+    "description": "摘要调度与“按天分文件”使用的时区，例如 Asia/Shanghai；留空使用宿主本地时区",
+    "default": ""
+  },
+  "digest_provider_id": {
+    "type": "string",
+    "description": "摘要使用的模型 provider ID（填 WebUI 服务提供商里显示的 id）；留空时依次尝试全局默认、会话默认、第一个聊天 provider",
+    "default": ""
+  },
+  "provider_wait_seconds": {
+    "type": "int",
+    "description": "启动补跑前等待宿主 provider 就绪的最长秒数；0 = 不等待（AstrBot 刚启动时 provider 可能晚几百毫秒注册）",
+    "default": 60
+  },
+  "digest_lookback": {
+    "type": "int",
+    "description": "启动/每日运行时补跑最近多少天（不含当天）；未完成的天会一直重试",
+    "default": 7,
+    "slider": {
+      "min": 1,
+      "max": 30,
+      "step": 1
+    }
+  },
+  "digest_workers": {
+    "type": "int",
+    "description": "同一 scope 内并发整理档案的数量（1-8）",
+    "default": 3,
+    "slider": {
+      "min": 1,
+      "max": 8,
+      "step": 1
+    }
+  },
+  "relations_enabled": {
+    "type": "bool",
+    "description": "摘要最后一步抽取档案之间的长期关系边",
+    "default": true
+  },
+  "review_enabled": {
+    "type": "bool",
+    "description": "每日用原始证据复核老档案；只在队列里标记问题，corrected 需人工确认",
+    "default": true
+  },
+  "dedupe_enabled": {
+    "type": "bool",
+    "description": "跨日去重：评分 ≥ auto_merge_score 且共享强标识的档案自动合并（合并前备份，可用 /memory_undo 撤销）",
+    "default": true
+  },
+  "auto_merge_score": {
+    "type": "string",
+    "description": "自动合并阈值（0.5-1.0 的小数，字符串形式），默认 0.9",
+    "default": "0.9"
+  },
+  "backup_keep": {
+    "type": "int",
+    "description": "保留最近多少份合并/去重备份；0 表示不清理（备份绝不自动删除线上数据）",
+    "default": 10,
+    "slider": {
+      "min": 0,
+      "max": 100,
+      "step": 1
+    }
+  },
+  "remember_enabled": {
+    "type": "bool",
+    "description": "允许模型调用 memory_remember 主动写入记忆点（默认关闭；日常写入只靠每日摘要）",
+    "default": false
+  },
+  "scope_enabled": {
+    "type": "dict",
+    "description": "每个会话的摘要开关 {scope: true/false}；已导入的会话首次升级自动启用，legacy: scope 永远只读",
+    "default": {}
+  },
+  "state_file": {
+    "type": "string",
+    "description": "scope 开关状态文件路径；留空使用插件数据目录下的 state.json",
+    "default": ""
+  },
+  "page_size": {
+    "type": "int",
+    "description": "管理页列表每页条数（10-200）",
+    "default": 50,
+    "slider": {
+      "min": 10,
+      "max": 200,
+      "step": 10
+    }
+  },
+  "graph_enabled": {
+    "type": "bool",
+    "description": "启用记忆星系（3D 图谱）页面与数据接口；关闭后管理页隐藏入口",
+    "default": true
+  }
+}

@@ -1,0 +1,235 @@
+"""插件入口：生命周期、迁移、入站/出站采集、失败不影响对话。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+from archive_test_helpers import requires_astrbot, load_plugin_main
+
+from archive.store import MessageArchiveStore
+
+SCOPE = "test_adapter:GroupMessage:123@chatroom"
+DAY = "2025-12-01"
+
+
+class Plain:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+class Image:
+    def __init__(self, *, path: str = "") -> None:
+        self.path = path
+        self.file = ""
+        self.url = ""
+
+
+class MessageObject:
+    def __init__(self, chain, *, message_id="m-1", timestamp=1764550800.0, raw_message=None):
+        self.message = chain
+        self.message_id = message_id
+        self.timestamp = timestamp
+        self.raw_message = raw_message
+
+
+class FakeEvent:
+    def __init__(self, chain, *, raw_message=None):
+        self.message_obj = MessageObject(chain, raw_message=raw_message)
+        self.unified_msg_origin = SCOPE
+        self._result = None
+
+    def get_sender_id(self):
+        return "wxid_sender"
+
+    def get_sender_name(self):
+        return "合成昵称"
+
+    def get_self_id(self):
+        return "wxid_bot"
+
+    def get_result(self):
+        return self._result
+
+
+class Result:
+    def __init__(self, chain):
+        self.chain = chain
+
+
+def make_plugin(tmp_path, monkeypatch, config=None):
+    main = load_plugin_main()
+
+    monkeypatch.setattr(
+        main.StarTools, "get_data_dir", staticmethod(lambda name: tmp_path / name)
+    )
+    plugin = main.MessageArchivePlugin(SimpleNamespace(), config or {})
+    plugin._setup()
+    return plugin
+
+
+def test_metadata_and_schema_are_valid():
+    import pytest
+
+    plugin_root = Path(__file__).resolve().parents[1]
+    schema = json.loads((plugin_root / "_conf_schema.json").read_text(encoding="utf-8"))
+    assert schema["capture_enabled"]["default"] is True
+    assert schema["data_dir"]["default"] == ""
+    assert schema["media_archive_enabled"]["default"] is True
+    assert schema["media_max_mb"]["default"] == 50
+    assert schema["retention_days"]["default"] == 0
+    assert schema["retention_auto"]["default"] is False
+    yaml = pytest.importorskip("yaml")
+    metadata = yaml.safe_load((plugin_root / "metadata.yaml").read_text(encoding="utf-8"))
+    assert metadata["name"] == "message_archive"
+    assert metadata["version"] == "0.2.1"
+    assert metadata["astrbot_version"] == ">=4.30,<5"
+    assert metadata["desc"]
+    assert "不调用 LLM" in metadata["desc"] or "不调 LLM" in metadata["desc"]
+
+
+@requires_astrbot
+def test_capture_inbound_and_outbound(tmp_path, monkeypatch):
+    plugin = make_plugin(tmp_path, monkeypatch)
+    plugin.tz = timezone.utc
+    # 入站普通消息
+    asyncio.run(plugin.capture_inbound(FakeEvent([Plain("今天聊了香薰")])))
+    # 入站撤回通知（空消息链 + golem_event）
+    recall_event = FakeEvent(
+        [],
+        raw_message={
+            "golem_event": {
+                "kind": "recall",
+                "target_message_id": "target-1",
+                "text": "撤回了一条消息",
+                "recalled_text": "原话",
+            }
+        },
+    )
+    recall_event.message_obj.message_id = "evt-1"
+    asyncio.run(plugin.capture_inbound(recall_event))
+    # 出站回复
+    outbound_event = FakeEvent([Plain("我记住了")])
+    outbound_event.message_obj.message_id = "m-2"
+    outbound_event._result = Result([Plain("我记得你")])
+    asyncio.run(plugin.capture_outbound(outbound_event))
+
+    root = tmp_path / "message_archive" / "messages"
+    assert plugin.store.root == root
+    records = plugin.store.read_day(SCOPE, DAY)
+    assert [item["direction"] for item in records] == ["in", "in", "out"]
+    assert records[0]["text"] == "今天聊了香薰"
+    assert records[1]["text"] == "[撤回] 撤回了一条消息"
+    assert records[1]["types"] == ["recall"]
+    assert records[1]["extra"]["golem_event"]["target_message_id"] == "target-1"
+    assert records[2]["text"] == "我记得你"
+
+
+@requires_astrbot
+def test_capture_disabled_does_nothing(tmp_path, monkeypatch):
+    plugin = make_plugin(tmp_path, monkeypatch, {"capture_enabled": False})
+    plugin.tz = timezone.utc
+    asyncio.run(plugin.capture_inbound(FakeEvent([Plain("不该落盘")])))
+    assert plugin.store.scopes() == []
+    assert not (tmp_path / "message_archive" / "messages").exists()
+
+
+@requires_astrbot
+def test_capture_failure_does_not_raise(tmp_path, monkeypatch):
+    main = load_plugin_main()
+
+    plugin = make_plugin(tmp_path, monkeypatch)
+    plugin.tz = timezone.utc
+
+    def boom(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(plugin.store, "append", boom)
+    asyncio.run(plugin.capture_inbound(FakeEvent([Plain("hello")])))
+    outbound = FakeEvent([Plain("hello")])
+    outbound._result = Result([Plain("reply")])
+    asyncio.run(plugin.capture_outbound(outbound))
+
+
+@requires_astrbot
+def test_data_dir_override(tmp_path, monkeypatch):
+    plugin = make_plugin(tmp_path, monkeypatch, {"data_dir": "custom"})
+    assert plugin.store.root == tmp_path / "message_archive" / "custom" / "messages"
+
+
+@requires_astrbot
+def test_initialize_migrates_legacy_messages_once(tmp_path, monkeypatch):
+    main = load_plugin_main()
+
+    legacy_file = (
+        tmp_path
+        / "memory_person"
+        / "memory"
+        / "messages"
+        / SCOPE.encode("utf-8").hex()
+        / f"{DAY}.jsonl"
+    )
+    legacy_file.parent.mkdir(parents=True)
+    legacy_record = {
+        "at": "2025-12-01T09:00:00+00:00",
+        "ts": 1764550800.0,
+        "day": DAY,
+        "scope": SCOPE,
+        "sender_id": "wxid_sender",
+        "sender_name": "合成昵称",
+        "message_id": "old-1",
+        "text": "旧副本消息",
+        "direction": "in",
+        "at_bot": False,
+        "types": ["text"],
+    }
+    legacy_file.write_text(
+        json.dumps(legacy_record, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        main.StarTools, "get_data_dir", staticmethod(lambda name: tmp_path / name)
+    )
+    plugin = main.MessageArchivePlugin(SimpleNamespace(), {})
+    asyncio.run(plugin.initialize())
+    target_file = (
+        tmp_path
+        / "message_archive"
+        / "messages"
+        / SCOPE.encode("utf-8").hex()
+        / f"{DAY}.jsonl"
+    )
+    assert target_file.is_file()
+    assert legacy_file.is_file()
+    assert [item["text"] for item in plugin.store.read_day(SCOPE, DAY)] == ["旧副本消息"]
+
+    # 再启动一次：幂等，不重复追加/不覆盖。
+    asyncio.run(plugin.initialize())
+    assert len(plugin.store.read_day(SCOPE, DAY)) == 1
+
+
+@requires_astrbot
+def test_archive_status_command_reports_stats(tmp_path, monkeypatch):
+    plugin = make_plugin(tmp_path, monkeypatch)
+    plugin.tz = timezone.utc
+    asyncio.run(plugin.capture_inbound(FakeEvent([Plain("你好")])))
+
+    class CommandEvent:
+        def __init__(self):
+            self.replies = []
+
+        def plain_result(self, text):
+            self.replies.append(text)
+            return text
+
+    async def collect():
+        return [item async for item in plugin.archive_status(command_event)]
+
+    command_event = CommandEvent()
+    results = asyncio.run(collect())
+    assert results
+    text = results[0]
+    assert "消息归档目录" in text
+    assert "会话 1 个" in text

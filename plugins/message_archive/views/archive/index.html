@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>消息归档</title>
+<link rel="icon" type="image/svg+xml" href="./icon.svg">
+<link rel="stylesheet" href="./assets/archive-admin.css">
+</head>
+<body>
+<div class="page">
+  <header class="page-head">
+    <div>
+      <h1>消息归档</h1>
+      <p class="sub">只读浏览 message_archive 全量消息归档：按会话与日期查看消息（最新在前）、附件预览与下载、关键字过滤、按 message_id 查找；管理员可导出单日 JSON / JSONL（导出保持原始时间正序）。不会修改或删除归档文件。</p>
+    </div>
+    <div class="head-actions">
+      <span class="badge" id="roleBadge">读取中…</span>
+      <button class="btn ghost" id="refreshBtn" type="button">刷新</button>
+    </div>
+  </header>
+
+  <section class="overview card" id="overview">
+    <p class="empty loading">正在读取归档概览…</p>
+  </section>
+
+  <div class="layout">
+    <aside class="card sessions">
+      <div class="card-head">
+        <h2>会话</h2>
+        <span class="muted" id="sessionCount"></span>
+      </div>
+      <div class="session-list" id="sessionList">
+        <p class="empty loading">加载中…</p>
+      </div>
+    </aside>
+
+    <main class="card main">
+      <div class="card-head">
+        <div class="session-heading">
+          <h2 id="sessionTitle">选择一个会话</h2>
+          <div class="muted mono" id="sessionMeta"></div>
+        </div>
+        <div class="toolbar">
+          <label class="inline-field">日期
+            <select id="daySelect" disabled></select>
+          </label>
+          <button class="btn tiny ghost" id="prevDayBtn" type="button" disabled>前一天</button>
+          <button class="btn tiny ghost" id="nextDayBtn" type="button" disabled>后一天</button>
+          <button class="btn tiny ghost" id="exportBtn" type="button" hidden>导出当天</button>
+        </div>
+      </div>
+
+      <div class="day-meta" id="dayMeta"></div>
+
+      <section class="tool-panel">
+        <div class="tool-row">
+          <span class="tool-label">全文过滤</span>
+          <input id="filterInput" type="search" placeholder="当前会话/日期内的关键字" autocomplete="off">
+          <input id="rangeStart" type="date" title="起始日期（可选，留空仅搜所选日期）">
+          <span class="muted">至</span>
+          <input id="rangeEnd" type="date" title="结束日期（可选，范围最多 31 天）">
+          <button class="btn primary" id="filterBtn" type="button">过滤</button>
+          <button class="btn ghost" id="clearFilterBtn" type="button">清除</button>
+        </div>
+        <div class="tool-row">
+          <span class="tool-label">按 message_id 查找</span>
+          <input id="findInput" type="search" placeholder="完整 message_id 或子串" autocomplete="off">
+          <select id="findMode" title="匹配方式">
+            <option value="auto">自动（精确优先）</option>
+            <option value="exact">精确</option>
+            <option value="fuzzy">模糊</option>
+          </select>
+          <select id="findScope" title="查找范围">
+            <option value="all">所有会话</option>
+          </select>
+          <button class="btn ghost" id="findBtn" type="button">查找</button>
+        </div>
+        <div class="find-results" id="findResults" hidden></div>
+      </section>
+
+      <div class="list-info" id="listInfo"></div>
+      <div class="message-list" id="messageList">
+        <p class="empty">从左侧选择一个会话查看消息。</p>
+      </div>
+      <div class="pager" id="pager"></div>
+    </main>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="modal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <h3 id="modalTitle"></h3>
+    <div class="modal-body" id="modalBody"></div>
+    <div class="modal-actions" id="modalActions"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>
