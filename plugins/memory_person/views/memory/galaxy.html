@@ -15,6 +15,7 @@
   <div id="stage">
     <div id="dust"><canvas id="dustCanvas"></canvas></div>
     <div id="graph"></div>
+    <div id="graph2d" hidden><canvas id="graph2dCanvas" aria-label="2D 记忆星系"></canvas></div>
     <div class="vignette"></div>
     <div class="focus-guide" id="focusGuide" aria-hidden="true">
       <div class="fg-ring" id="fgRing2"><span>2 跳</span></div>
@@ -78,8 +79,45 @@
       </header>
       <div class="subbar glass">
         <div class="type-filters" id="typeFilters"></div>
+        <div class="g-tools" id="galaxyTools">
+          <select class="tool-select" id="recentSelect" title="只看近期记忆">
+            <option value="0">全部时间</option>
+            <option value="7">最近 7 天</option>
+            <option value="30">最近 30 天</option>
+          </select>
+          <select class="tool-select" id="edgeSelect" title="边显示策略">
+            <option value="smart">智能边</option>
+            <option value="all">全部边</option>
+            <option value="none">隐藏边</option>
+          </select>
+          <button class="tool-btn active" id="labelsBtn" type="button" aria-pressed="true" title="显示/隐藏标签">标签</button>
+          <select class="tool-select" id="layoutSelect" title="布局模式：自由力导向 / 社区分区">
+            <option value="force">自由布局</option>
+            <option value="community">社区分区</option>
+          </select>
+          <select class="tool-select" id="clusterSelect" title="聚类折叠">
+            <option value="off">不折叠</option>
+            <option value="community">按聚类折叠</option>
+            <option value="type">按类型折叠</option>
+          </select>
+          <select class="tool-select" id="hopSelect" title="聚焦跳数">
+            <option value="1">聚焦 1 跳</option>
+            <option value="2">聚焦 2 跳</option>
+            <option value="all">聚焦全图</option>
+          </select>
+          <button class="tool-btn" id="nodesBtn" type="button" title="打开节点列表">节点列表</button>
+          <button class="tool-btn" id="focusExitBtn" type="button" hidden title="退出聚焦子图">退出聚焦</button>
+        </div>
         <div class="breadcrumb" id="breadcrumb"></div>
+        <span class="render-status" id="renderStatus"></span>
         <div class="stat-strip" id="statStrip"></div>
+      </div>
+      <div class="overview-bar glass" id="overviewBar" hidden>
+        <span class="ob-dot"></span>
+        <span class="ob-text" id="overviewText"></span>
+        <span class="ob-spacer"></span>
+        <button class="tool-btn primary" id="loadFullBtn" type="button">加载完整图谱</button>
+        <button class="tool-btn" id="backOverviewBtn" type="button" hidden>切回概览</button>
       </div>
     </div>
 
@@ -136,6 +174,35 @@
     </div>
     <div class="pick-tip" id="pickTip" aria-hidden="true"></div>
     <div class="pick-menu glass" id="pickMenu" role="dialog" aria-label="重叠目标"></div>
+    <div class="g-modal-backdrop" id="gModal" hidden>
+      <div class="g-modal" role="dialog" aria-modal="true" aria-labelledby="gModalTitle">
+        <h3 id="gModalTitle"></h3>
+        <p id="gModalText" class="g-modal-text"></p>
+        <textarea id="gModalInput" rows="6" hidden></textarea>
+        <div class="g-modal-actions">
+          <button class="tool-btn" id="gModalCancel" type="button">取消</button>
+          <button class="tool-btn primary" id="gModalOk" type="button">确定</button>
+        </div>
+      </div>
+    </div>
+    <div class="g-modal-backdrop" id="nodeListModal" hidden>
+      <div class="g-modal node-list-dialog" role="dialog" aria-modal="true" aria-labelledby="nodeListTitle">
+        <div class="nl-head">
+          <h3 id="nodeListTitle">节点列表</h3>
+          <button class="nl-close" id="nodeListClose" type="button" title="关闭">×</button>
+        </div>
+        <div class="nl-tools">
+          <input id="nodeListSearch" type="search" autocomplete="off" placeholder="搜索名称 / 摘要 / 标签…">
+          <select id="nodeListSort" class="tool-select" title="排序方式">
+            <option value="importance">按权重</option>
+            <option value="degree">按连接度</option>
+            <option value="name">按名称</option>
+          </select>
+        </div>
+        <div class="nl-meta" id="nodeListMeta"></div>
+        <div class="nl-list" id="nodeListItems"></div>
+      </div>
+    </div>
     <div class="toast" id="toast"></div>
   </div>
 </div>

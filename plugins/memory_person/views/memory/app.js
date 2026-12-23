@@ -64,6 +64,14 @@ function toast(message) {
   toast.timer = setTimeout(() => { els.toast.hidden = true; }, 2600);
 }
 
+function galaxyHref(scope, entryId) {
+  const params = new URLSearchParams();
+  if (scope) params.set("scope", scope);
+  if (entryId) params.set("focus", entryId);
+  const query = params.toString();
+  return "./galaxy.html" + (query ? "?" + query : "");
+}
+
 function fmtTime(value) {
   if (!value) return "";
   const date = new Date(value);
@@ -284,7 +292,12 @@ function renderEntries() {
       <span class="entry-kind">[${esc(row.kind)}/${esc(row.type || row.kind)}]</span>
       <span class="entry-time">${esc(fmtTime(row.updatedAt))}</span>
       ${row.archived ? '<span class="badge">已归档</span>' : ""}
-      ${row.summary ? `<span class="entry-summary">— ${esc(row.summary)}</span>` : ""}`;
+      ${row.summary ? `<span class="entry-summary">— ${esc(row.summary)}</span>` : ""}
+      ${state.graphEnabled ? `<a class="entry-locate" href="${esc(galaxyHref(state.selected, row.id))}" title="在记忆星系中定位这条记忆">在星系中定位</a>` : ""}`;
+    const locateLink = summary.querySelector(".entry-locate");
+    if (locateLink) {
+      locateLink.addEventListener("click", (event) => event.stopPropagation());
+    }
     details.appendChild(summary);
     const body = document.createElement("div");
     body.className = "entry-body";
@@ -335,7 +348,8 @@ async function loadDetail(container, entryId) {
     <span class="mono">${esc(data.id)}</span>
     ${data.mergedInto ? `<span class="badge">已合并 → ${esc(data.mergedInto)}</span>` : ""}
     ${data.review ? `<span class="badge warn">复核：${esc(data.review)}</span>` : ""}
-    ${data.tags.length ? `<span class="muted">标签：${esc(data.tags.join(" / "))}</span>` : ""}`;
+    ${data.tags.length ? `<span class="muted">标签：${esc(data.tags.join(" / "))}</span>` : ""}
+    ${state.graphEnabled ? `<a class="entry-locate" href="${esc(galaxyHref(state.selected, data.id))}" title="在记忆星系中定位这条记忆">在星系中定位</a>` : ""}`;
   container.appendChild(meta);
 
   if (data.reviewNote || data.reviewPatch) {

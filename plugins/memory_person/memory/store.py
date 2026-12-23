@@ -621,7 +621,11 @@ class MemoryStore:
         reason: str = "",
         valid_days: int = 0,
     ) -> Entry:
-        """执行复核状态机；语义与 Go ``Store.ApplyReview`` 一致。"""
+        """执行复核状态机（语义对齐 Go ``Store.ApplyReview``，corrected 按群聊策略直接采纳）。
+
+        ``corrected`` 会把修正稿直接写入正文（覆盖前保存 revision，管理页可回滚），
+        并清空复核状态；正文未变化时只清状态、不记 revision。
+        """
         entry = self.open(scope, entry_id)
         if entry is None:
             raise StoreError(f"entry {entry_id} not found")
@@ -631,6 +635,7 @@ class MemoryStore:
         now = utc_now()
         note = limit_runes((reason or "").strip(), 400)
         entry.checked_at = now
+        body_changed = False
         if verdict == "consistent":
             entry.failed_checks = 0
             if entry.review in ("unverified", "stale"):
@@ -644,11 +649,17 @@ class MemoryStore:
             if not patch:
                 raise StoreError("corrected review needs a patch")
             entry.failed_checks = 0
-            entry.review = "conflict"
-            entry.review_patch = patch
-            entry.review_note = note or "复核发现档案与证据不一致，等待人工确认"
+            entry.review = ""
+            entry.review_patch = ""
+            entry.review_note = limit_runes(
+                f"复核自动修正：{note}" if note else "复核自动修正", 400
+            )
             if confidence > 0:
                 entry.confidence = clamp_confidence(confidence)
+            if patch != entry.content:
+                entry.content = patch
+                entry.author = "review"
+                body_changed = True
         elif verdict == "unsupported":
             entry.failed_checks += 1
             base = entry.confidence if entry.confidence > 0 else 0.8
@@ -677,9 +688,12 @@ class MemoryStore:
         else:
             raise StoreError(f"unknown review verdict {verdict!r}")
 
-        updated = self.write_entry(
-            scope, entry, keep_revision=False, write_log=False, touch_updated=False
-        )
+        if body_changed:
+            updated = self.write_entry(scope, entry, keep_revision=True)
+        else:
+            updated = self.write_entry(
+                scope, entry, keep_revision=False, write_log=False, touch_updated=False
+            )
         self._append_review_log(
             scope, updated, verdict=verdict, confidence=confidence, reason=note
         )

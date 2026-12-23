@@ -319,8 +319,20 @@ class MemoryPersonPlugin(Star):
             if request.query.get("catalog", "") == "1":
                 result = admin.graph_catalog(store, **scope_options)
             else:
+                overview_raw = str(request.query.get("overview", "")).strip().lower()
+                limit_raw = request.query.get("limit", "")
+                limit: int | None = None
+                if limit_raw not in (None, ""):
+                    try:
+                        limit = int(limit_raw)
+                    except (TypeError, ValueError):
+                        limit = None
                 result = admin.graph_payload(
-                    store, request.query.get("scope", ""), **scope_options
+                    store,
+                    request.query.get("scope", ""),
+                    overview=overview_raw in ("1", "true", "yes"),
+                    limit=limit,
+                    **scope_options,
                 )
         except Exception as exc:  # noqa: BLE001
             return self._api_error(exc)

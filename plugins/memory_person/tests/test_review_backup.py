@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 
+import pytest
+
 from memory.backup import backup_scope, list_backups, restore_backup, undo_latest
 from memory.dedupe import auto_merge_scope
 from memory.model import KIND_ENTITY, Entry, Relation, WriteInput
@@ -127,10 +129,11 @@ def test_review_unsupported_twice_archives(tmp_path):
     assert "自动归档" in current.review_note
 
 
-def test_review_corrected_only_writes_patch(tmp_path):
+def test_review_corrected_applies_patch_and_keeps_revision(tmp_path):
     store = MemoryStore(tmp_path / "memory")
     entry = entity(store, "entry-a-000000000000000000", "张三", content="旧正文")
     point(store, "pt-20261201-abcdef123456", entry.id)
+    before = store.open(SCOPE, entry.id)
     llm = ReviewLLM(
         {
             "verdict": "corrected",
@@ -139,11 +142,64 @@ def test_review_corrected_only_writes_patch(tmp_path):
             "reason": "原话推翻了旧表述",
         }
     )
-    asyncio.run(run_review_scope(llm, store, SCOPE))
+    result = asyncio.run(run_review_scope(llm, store, SCOPE))
+    assert result["reviewed"] == 1
+    assert result["flagged"] == 0
     current = store.open(SCOPE, entry.id)
-    assert current.content == "旧正文"
-    assert current.review == "conflict"
-    assert current.review_patch == "新正文"
+    assert current.content == "新正文"
+    assert current.review == ""
+    assert current.review_patch == ""
+    assert current.failed_checks == 0
+    assert current.confidence == pytest.approx(0.8)
+    assert current.review_note == "复核自动修正：原话推翻了旧表述"
+    assert current.checked_at is not None
+    assert current.updated_at is not None and current.updated_at >= before.updated_at
+    assert current.author == "review"
+    revisions = store.revisions(SCOPE, entry.id)
+    assert len(revisions) == 1
+    restored = store.restore_revision(SCOPE, entry.id, revisions[0])
+    assert restored.content == "旧正文"
+
+
+def test_apply_review_corrected_falls_back_to_summary_patch(tmp_path):
+    store = MemoryStore(tmp_path / "memory")
+    entry = entity(store, "entry-a-000000000000000000", "张三", content="旧正文")
+    updated = store.apply_review(
+        SCOPE,
+        entry.id,
+        "corrected",
+        summary_patch="摘要里的新正文",
+        reason="证据更正",
+    )
+    assert updated.content == "摘要里的新正文"
+    assert updated.review == ""
+    assert updated.review_patch == ""
+    assert updated.review_note == "复核自动修正：证据更正"
+    assert store.revisions(SCOPE, entry.id)
+
+
+def test_apply_review_corrected_same_content_only_clears_state(tmp_path):
+    store = MemoryStore(tmp_path / "memory")
+    entry = entity(store, "entry-a-000000000000000000", "张三", content="同一正文")
+    marked = store.mark_review(SCOPE, entry.id, "conflict", "旧冲突")
+    marked.review_patch = "同一正文"
+    marked = store.write_entry(SCOPE, marked)
+    revisions_before = store.revisions(SCOPE, entry.id)
+    updated = store.apply_review(
+        SCOPE,
+        entry.id,
+        "corrected",
+        content_patch="同一正文",
+        confidence=0.7,
+        reason="复核",
+    )
+    assert updated.content == "同一正文"
+    assert updated.review == ""
+    assert updated.review_patch == ""
+    assert updated.failed_checks == 0
+    assert updated.review_note == "复核自动修正：复核"
+    assert updated.updated_at.replace(microsecond=0) == marked.updated_at.replace(microsecond=0)
+    assert store.revisions(SCOPE, entry.id) == revisions_before
 
 
 def test_review_without_evidence_marks_note_once(tmp_path):

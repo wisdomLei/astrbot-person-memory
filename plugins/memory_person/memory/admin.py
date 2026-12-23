@@ -432,6 +432,8 @@ def graph_payload(
     scope: str,
     *,
     now: datetime | None = None,
+    overview: bool = False,
+    limit: int | None = None,
     archive_data_dir: str | Path | None = None,
     scope_map: Mapping[str, str] | None = None,
 ) -> dict:
@@ -447,14 +449,18 @@ def graph_payload(
         archive_names = read_archive_scope_names(
             store, archive_data_dir=archive_data_dir
         )
-        payload["scopes"].append(
-            graph_builder.build_graph(
-                scope,
-                scope_label(scope, names=archive_names, scope_map=scope_map),
-                entries,
-                now=now,
-            )
+        graph = graph_builder.build_graph(
+            scope,
+            scope_label(scope, names=archive_names, scope_map=scope_map),
+            entries,
+            now=now,
         )
+        if overview:
+            graph = graph_builder.overview_graph(
+                graph,
+                graph_builder.DEFAULT_OVERVIEW_LIMIT if limit is None else limit,
+            )
+        payload["scopes"].append(graph)
     return payload
 
 

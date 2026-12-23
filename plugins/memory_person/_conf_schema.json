@@ -161,7 +161,7 @@
   },
   "review_enabled": {
     "type": "bool",
-    "description": "每日用原始证据复核老档案；只在队列里标记问题，corrected 需人工确认",
+    "description": "每日用原始证据复核老档案；corrected 自动改写正文（保留修订可回滚），其余在队列里标记问题",
     "default": true
   },
   "dedupe_enabled": {

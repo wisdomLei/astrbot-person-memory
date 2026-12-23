@@ -7,7 +7,8 @@
   → 30 天未复核且之后又更新过；conflict / merge 永不复核；
 - 模型只能看到 host 选出的 8 条证据与 5 条记忆点；
 - 没有证据时不浪费模型调用，直接标记固定说明；
-- corrected 只写 ``review_patch``，等人工确认；unsupported 连续两次自动归档。
+- corrected 直接把修正正文写入档案（覆盖前保留 revision，可在管理页回滚）；
+  unsupported 连续两次自动归档。
 """
 
 from __future__ import annotations

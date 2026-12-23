@@ -20,8 +20,10 @@ AstrBot「记忆」插件：读取 [`message_archive`](../message_archive/README
   请求前检索并注入，`inject_budget_chars` 控制字符预算。
 - **管理页**：`views/memory/index.html` 提供 scope 列表与开关、搜索、编辑正文、归档/恢复、
   永久删除、修订回滚、合并、复核与挂靠。
-- **3D 记忆星系**：`views/memory/galaxy.html` 以 three.js + 3d-force-graph 展示会话内的实体、
-  记忆点与关系边，支持星系/聚焦/时间线/健康四个视图。前端库已放在 `assets/vendor/`，不依赖公网 CDN。
+- **记忆星系**：`views/memory/galaxy.html` 以 three.js + 3d-force-graph 展示会话内的实体、
+  记忆点与关系边，支持星系/聚焦/时间线/健康四个视图；默认概览（可加载完整图谱）、
+  1/2 跳聚焦子图、聚类折叠、节点列表、独立 Canvas 2D 视图与社区分区布局。前端库已放在
+  `assets/vendor/`，不依赖公网 CDN。
 - **旧数据导入**：支持导入旧版 markdown 记忆快照（`memory/importer.py` 与 `tools/` 下的导入工具）。
 
 ## 目录
@@ -29,6 +31,7 @@ AstrBot「记忆」插件：读取 [`message_archive`](../message_archive/README
 ```text
 plugins/memory_person/
 ├── metadata.yaml
+├── GALAXY_DECLUTTER.md     # 记忆星系降噪与 2D/分区浏览设计说明
 ├── main.py                 # Star 子类、LLM 工具、管理命令、管理页 Web API
 ├── _conf_schema.json
 ├── requirements.txt
@@ -69,7 +72,8 @@ plugins/memory_person/
 │   └── icon.svg
 ├── tools/
 │   ├── legacy_import.py            # 旧会话 ID 映射规则
-│   └── import_relaybot_legacy.py   # 旧版记忆快照批量导入工具
+│   ├── import_relaybot_legacy.py   # 旧版记忆快照批量导入工具
+│   └── preview_galaxy.py           # 合成数据/快照只读预览服务
 └── tests/                  # pytest：导入、检索、摘要、复核、备份、管理页、插件加载
 ```
 
@@ -116,7 +120,7 @@ plugins/memory_person/
 - 附件：读取 `attachments[i].archive_path`（归档内绝对路径）；旧记录缺该字段或为空串时回退
   组件原 `path` 仅作兼容，不保证原路径仍存在。`forward_records` 由 `message_archive` 代管，
   本插件不消费其内容，但保持目录约定兼容。
-- 兼容版本：`memory_person 0.5.3` ↔ `message_archive 0.2.1`（以及更早的 0.2.0 / 0.1.0
+- 兼容版本：`memory_person 0.6.0` ↔ `message_archive 0.2.1`（以及更早的 0.2.0 / 0.1.0
   归档记录：缺 `attachments` / `archive_*` / `group_name` 字段时正常降级）。
 
 消息记录每行一条 JSON，字段：`at`（带时区 ISO 时间）、`ts`、`day`、`scope`、`sender_id`、
@@ -128,6 +132,16 @@ plugins/memory_person/
 `iter_range(scope, start, end)`，按「主归档目录 → 旧目录」逐天回退；
 `find_message(scope, message_ids)` 供证据按平台消息 ID 回查（同样归档优先、旧目录回退）。
 `append` 仍保留在代码里但不再由插件调用；**没有 cleanup / TTL 方法**。
+
+### 版本说明
+
+- 0.5.4：证据复核的 `corrected`（档案正文与证据矛盾）直接采纳修正正文并生效：
+  写入 `content` 前保存 revision（管理页可回滚），同时清空 `review` / `review_patch`、
+  `failed_checks` 归零并记录 `review_note`（「复核自动修正：…」）；新旧正文相同时
+  只清复核状态。`unsupported` 两次自动归档与 `time_sensitive` 设 `stale_after` 不变。
+- 0.6.0：记忆星系降噪与浏览改造（设计说明见 `GALAXY_DECLUTTER.md`）：L1/L2/L3 分层入口、
+  默认概览与完整图谱切换、1/2 跳聚焦子图、聚类折叠、节点列表、独立 Canvas 2D 视图、
+  社区分区布局、社区命名阈值 5 次、移除时段分区；详情抽屉高度贴合内容。
 
 ## 配置项
 
@@ -193,8 +207,8 @@ plugins/memory_person/
 5. **写入**：先写实体（覆盖前存 revision），再合并被吸收档案，最后写稳定 ID
    的 L3 记忆点（重跑覆盖，不重复）。任一阶段失败不写天标记，下次补跑。
 6. **关系边**：只接受候选档案里的端点，每档案每天最多 20 条边。
-7. **复核**：每晚最多 25 条/scope；`corrected` 只写 `review_patch` 等人工确认，
-   `unsupported` 连续两次自动归档，`time_sensitive` 设 `stale_after`。
+7. **复核**：每晚最多 25 条/scope；`corrected` 直接将修正正文写入档案（覆盖前保留
+   revision，可在管理页回滚），`unsupported` 连续两次自动归档，`time_sensitive` 设 `stale_after`。
 
 ## 合并、备份与 undo
 
@@ -283,11 +297,15 @@ views:
 
 - 管理页 `index.html`：scope 列表与开关、搜索（名称/摘要/正文/标签）、正文编辑、
   归档/恢复、永久删除、最近修订回滚、合并与复核；
-- 星系页 `galaxy.html`：基于 three.js / 3d-force-graph 的 3D 记忆星系，交互与数据形态参考
-  `wx-bot` 的星系控制台并适配为 AstrBot 插件页：
+- 星系页 `galaxy.html`：基于 three.js / 3d-force-graph 与独立 Canvas 2D 渲染器的记忆星系，
+  交互与数据形态参考 `wx-bot` 的星系控制台并适配为 AstrBot 插件页：
   - 直接加载本地 `assets/vendor/` 下的库，不依赖公网 CDN；
-  - 首次只请求 `graph?catalog=1` 获取 scope 目录，选中后再拉取单个 scope 的完整图数据；
+  - 首次只请求 `graph?catalog=1` 获取 scope 目录，选中后再拉取单个 scope 的图谱数据
+    （默认 `overview=1&limit=600` 概览，可加载完整图谱与切回概览）；
   - 支持星系/聚焦/时间线/健康四个视图、搜索、类型过滤、悬停一跳邻域、节点详情抽屉与审核队列；
+  - 支持 3D/2D 切换、自由布局/社区分区布局、1/2 跳聚焦子图、聚类折叠（按聚类/按类型）、
+    节点列表、近期时间过滤与边显示策略；管理页列表/详情提供「在星系中定位」深链；
+  - 管理页与星系页的确认/输入均使用页内对话框，不依赖 `window.confirm` / `window.prompt`；
   - 前端把旧控制台路径（`/api/memory/graph`、`/memory/*`）映射到插件 API 前缀；
     在 AstrBot sandbox iframe 中通过 `window.AstrBotPluginView` bridge 调接口，直接打开
     view URL 时回退到带 `/api/v1/plugins/extensions/memory_person/` 前缀的同源 fetch，
@@ -295,8 +313,6 @@ views:
   - scope 标签由后端返回（`scope_label`）：优先 `message_archive` 的 `scope_names.json`
     中的群名，缺失/坏索引/未匹配时回退“群 <短id>”或既有私聊/旧会话短 id 标签；
     管理页列表与星系 catalog、单 scope 图谱名称一致；
-  - **注意**：星系页仍保留浏览器原生 `window.confirm` / `window.prompt` 操作；在 AstrBot
-    沙箱 iframe（没有 `allow-modals`）中这些操作不可用，编辑/删除/合并等请优先在管理页完成。
 
 接口（Dashboard 转发到 `/api/v1/plugins/extensions/memory_person/…`）：
 
@@ -314,7 +330,7 @@ views:
 | POST | `merge` | 合并档案（先备份 scope，可 `/memory_undo` 撤销） |
 | POST | `review` | 设置/清除复核标记 |
 | POST | `link` | 挂靠/摘除记忆点的归属档案 |
-| GET | `graph` | `?catalog=1` 目录，或 `?scope=` 完整图数据 |
+| GET | `graph` | `?catalog=1` 目录，或 `?scope=` 图谱数据（可加 `overview=1&limit=N` 概览裁剪） |
 
 星系页还使用 `/memory/*` 兼容路由（`memory/edit`、`memory/merge` 等），语义与上表一致。
 鉴权：读操作要求 Dashboard 登录；写操作要求当前用户名等于 Dashboard 配置里的
@@ -329,15 +345,15 @@ views:
 - 旧会话 → 新 scope 的可配置映射；未映射走 `legacy:` 只读 scope；
 - 可选每轮注入最近记忆（默认关闭）；
 - 按会话读取 `message_archive` 归档（含旧目录回退）并每日离线摘要、合并/去重/关系边/证据复核
-  （合并与去重前备份，可 undo）；
-- 管理页浏览/搜索/编辑/归档/删除/回滚；星系页查看图谱、合并、复核、挂靠。
+  （合并与去重前备份，可 undo；矛盾修正自动采纳并保留修订可回滚）；
+- 管理页浏览/搜索/编辑/归档/删除/回滚；星系页查看图谱、定位条目、合并、复核、挂靠。
 
 **不能 / 已知限制：**
 
 - 不做 embedding / 向量检索，不联网，不存密钥；
 - 不做消息采集与消息 TTL / 自动删除；消息归档由 `message_archive` 负责并默认永久保留；
 - 摘要会把当天消息发送给用户配置的 LLM provider；
-- 复核得出 `corrected` 时仍需人工在管理页确认；
+- 复核得出 `corrected` 时自动改写正文（保留 revision 可回滚），不保留待人工确认的草稿；
 - 不处理 AstrBot 的 `platform_message_history`；
 - 不解决「旧微信群 vs 新平台群」的语义错位，映射必须人工决定；
 - 3D 记忆星系依赖仓库内置的 vendor 前端库（three.js / 3d-force-graph），离线可用但体积较大；
@@ -359,10 +375,11 @@ bigram、排序、归档/墓碑、越权 scope、跨会话、结果裁剪、`mem
 配置边界；消息归档读取与旧目录回退、不再注册采集钩子、抽取重试/拆批、事实清洗与分组、
 实体合并、摘要流水线、关系边、跨日去重、备份/undo、复核状态机、旧数据兼容写入、
 调度时间计算；管理页（列表/搜索/分页、编辑与修订回滚、归档/删除、复核保持 `updated_at`、
-合并墓碑与重指向、去重评分、图谱节点/边/统计/收件箱、scope 标签读取 `message_archive`
-群名索引与回退/规范化匹配不跨群、参数校验、鉴权与返回结构）；相关度阶梯、`memory_open`
-结构与修订、注入字符预算、提示词引导、默认 0 条不注入、scope 关闭时工具拒绝；
-插件加载与工具调用。测试数据全部为合成值。
+合并墓碑与重指向、去重评分、图谱节点/边/统计/收件箱、星系降噪（节点权重/聚类/概览裁剪、
+2D 与社区分区约束、详情抽屉高度）、预览服务（合成数据与快照只读）、scope 标签读取
+`message_archive` 群名索引与回退/规范化匹配不跨群、参数校验、鉴权与返回结构）；
+相关度阶梯、`memory_open` 结构与修订、注入字符预算、提示词引导、默认 0 条不注入、
+scope 关闭时工具拒绝；插件加载与工具调用。测试数据全部为合成值。
 
 ## 设计说明
 
@@ -376,8 +393,8 @@ bigram、排序、归档/墓碑、越权 scope、跨会话、结果裁剪、`mem
 7. **响应上限 4 KiB**：`max_result_bytes` 控制 `memory_search` 返回体积。
 8. **每轮注入默认关闭**：`inject_count=0`，避免无谓占用上下文；需要时再开启。
 9. **`data_dir` 是 store root，导入器 `--to` 是插件数据目录**：两种语义在配置与 CLI 帮助里分别写明。
-10. **管理页不用 `window.confirm/prompt`**：AstrBot 插件页沙箱没有 `allow-modals`，确认/编辑都改成页内对话框；
-    星系页保留旧交互，因此其中的原生 confirm/prompt 在 iframe 内不可用。
+10. **页面不用 `window.confirm/prompt`**：AstrBot 插件页沙箱没有 `allow-modals`，管理页与星系页的
+    确认/编辑都使用页内对话框。
 11. **消息采集已迁到 `message_archive`**：本插件不再注册消息采集钩子；旧 `capture_enabled` 配置键保留但无效，
     旧消息目录只读回退，迁移由 `message_archive` 启动流程负责。
 

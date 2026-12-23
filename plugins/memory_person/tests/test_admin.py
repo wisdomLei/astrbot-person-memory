@@ -149,6 +149,30 @@ def test_mark_review_keeps_updated_at(store: MemoryStore) -> None:
     assert store.get_entry("umo-a", "ent-zhangsan").review == ""
 
 
+def test_apply_review_corrected_updates_admin_detail_and_graph(store: MemoryStore) -> None:
+    store.apply_review(
+        "umo-a",
+        "ent-zhangsan",
+        "corrected",
+        content_patch="张三的新正文",
+        confidence=0.9,
+        reason="原话",
+    )
+    detail = admin.entry_detail(store, "umo-a", "ent-zhangsan")
+    assert detail["content"] == "张三的新正文"
+    assert detail["review"] == ""
+    assert detail["reviewPatch"] == ""
+    assert detail["reviewNote"] == "复核自动修正：原话"
+    assert detail["revisions"]
+
+    entries = store.list_entries("umo-a", include_archived=True)
+    scope = build_graph("umo-a", "群 A", entries, now=BASE)
+    review_items = [item for item in scope["inbox"] if item["kind"] == "review"]
+    assert not any(
+        item["target"] == "e|umo-a|ent-zhangsan" for item in review_items
+    )
+
+
 def test_attach_entity_ids_dedupes(store: MemoryStore) -> None:
     entry = store.attach_entity_ids(
         "umo-a",

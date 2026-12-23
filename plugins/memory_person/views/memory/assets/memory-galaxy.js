@@ -50,8 +50,14 @@
   // console with many groups no longer downloads and keeps every galaxy in
   // memory just to show one.
   function fetchCatalog() { return fetchJSON("/api/memory/graph?catalog=1"); }
-  function fetchScopeGraph(id) {
-    return fetchJSON("/api/memory/graph?scope=" + encodeURIComponent(id));
+  function fetchScopeGraph(id, opts = {}) {
+    const params = new URLSearchParams();
+    params.set("scope", id);
+    if (opts.overview) {
+      params.set("overview", "1");
+      params.set("limit", String(opts.limit || state.overviewLimit));
+    }
+    return fetchJSON("/api/memory/graph?" + params.toString());
   }
 
   // postForm 对应控制台的表单提交；插件接口接受 JSON（bridge）或表单（回退）。
@@ -121,7 +127,7 @@
   const TYPE_INDEX = { person: 0, event: 1, topic: 2, place: 3, item: 4, note: 5 };
   const LAYER_NAME = ["SCOPE", "L1", "L2", "L3"];
   const REVIEW_LABELS = {
-    conflict: "待确认修正",
+    conflict: "正文冲突",
     unverified: "证据未确认",
     stale: "可能过期",
     dangling: "断链",
@@ -130,6 +136,18 @@
     merge: "待合并",
   };
   const LAYER_DELAY = [0, 170, 430, 780];
+  const DEFAULT_EDGE_K = 6;
+  const DEFAULT_EDGE_THRESHOLD = 0.15;
+  const LABEL_GRID_W = 104;
+  const LABEL_GRID_H = 16;
+  const DEFAULT_LABEL_DIST = 840;
+  const DEFAULT_OVERVIEW_LIMIT = 600;
+  const DEFAULT_MAX_POINTS = 5000;
+  const HUB_NODE_LIMIT = 14;
+  const UNREACHABLE_HOP = 999;
+  const DAY_MS = 86400000;
+  const TWO_D_MIN_SCALE = 0.12;
+  const TWO_D_MAX_SCALE = 6;
 
   const state = {
     scopeId: null,
@@ -141,6 +159,7 @@
     hoverEdge: null,
     view: "galaxy",
     mode: "3d",
+    layoutMode: "force",
     timeCursor: 1,
     playing: false,
     includeMerged: false,
@@ -148,6 +167,22 @@
     inboxHidden: new Set(),
     entranceActive: true,
     lod: false,
+    edgeMode: "smart",
+    edgeK: DEFAULT_EDGE_K,
+    edgeThreshold: DEFAULT_EDGE_THRESHOLD,
+    showLabels: true,
+    recentDays: 0,
+    cameraDist: DEFAULT_LABEL_DIST,
+    dataMode: "overview",
+    overview: null,
+    focusHops: "1",
+    subgraphCenter: null,
+    overviewLimit: DEFAULT_OVERVIEW_LIMIT,
+    maxPoints: DEFAULT_MAX_POINTS,
+    loadingFull: false,
+    fullLoadMs: null,
+    clusterMode: "off",
+    expandedClusters: new Set(),
   };
 
   const errors = [];
@@ -185,12 +220,21 @@
   let healthPulse = 0;
   let spinning = false;
   let axisGroup = null;
+  let clusterRoot = null;
+  const clusterObjects = new Map();
+  let clustersDirty = true;
+  let lastClusterT = 0;
+  let twoD = null;
+  const glowSpriteCache2D = new Map();
+  let partitionGroup = null;
+  let partitionGroupSig = "";
   // Auto-orbit is opt-in: the page opens with a still galaxy, and the toolbar
   // button turns the idle drift on for anyone who wants it. The choice is
   // remembered per browser, the idle timer still pauses it after a drag.
   const ORBIT_KEY = "wxbot-galaxy-orbit";
   const SCOPE_KEY = "wxbot-galaxy-scope";
   const MODE_KEY = "wxbot-galaxy-mode";
+  const LAYOUT_KEY = "wxbot.memoryGalaxy.layout";
   const ORBIT_IDLE_MS = 800;
   const ORBIT_RADIANS_PER_MS = 0.00007;
   let orbitEnabled = false;
@@ -204,6 +248,14 @@
   let pointerDown = null;
   let suppressClick = false;
   let pickList = [];
+  let modalResolve = null;
+  let loopHandle = 0;
+  let alive = true;
+  let labelsDirty = true;
+  let labelsBuiltAt = 0;
+  let labelsSig = "";
+  let acceptedLabels = [];
+  let fullLoadTimer = 0;
 
   const dust = { stars: [], px: 0, py: 0, tx: 0, ty: 0 };
   const $ = (id) => document.getElementById(id);
@@ -277,6 +329,67 @@
     toastEl.classList.add("show");
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2400);
+  }
+
+  /* ------------------------------------------------------------------ *
+   * in-page dialog (iframe sandbox blocks window.confirm/prompt)
+   * ------------------------------------------------------------------ */
+
+  function openDialog({ title, text = "", input = null, okLabel = "确定" }) {
+    const modal = $("gModal");
+    const titleEl = $("gModalTitle");
+    const textEl = $("gModalText");
+    const inputEl = $("gModalInput");
+    const okEl = $("gModalOk");
+    if (!modal || !titleEl || !textEl || !inputEl || !okEl) return Promise.resolve(null);
+    titleEl.textContent = title;
+    textEl.textContent = text;
+    textEl.hidden = !text;
+    okEl.textContent = okLabel;
+    if (input == null) {
+      inputEl.hidden = true;
+      inputEl.value = "";
+    } else {
+      inputEl.hidden = false;
+      inputEl.value = input;
+    }
+    modal.hidden = false;
+    if (input == null) okEl.focus();
+    else setTimeout(() => inputEl.focus(), 0);
+    return new Promise((resolve) => { modalResolve = resolve; });
+  }
+
+  function closeDialog(value) {
+    const modal = $("gModal");
+    if (modal) modal.hidden = true;
+    const resolve = modalResolve;
+    modalResolve = null;
+    if (resolve) resolve(value);
+  }
+
+  function confirmDialog(title, text, okLabel = "继续") {
+    return openDialog({ title, text, okLabel }).then((value) => value === true);
+  }
+
+  function promptDialog(title, text, value = "", okLabel = "保存") {
+    return openDialog({ title, text, input: value || "", okLabel }).then((result) =>
+      typeof result === "string" ? result : null);
+  }
+
+  function bindDialog() {
+    const modal = $("gModal");
+    const okEl = $("gModalOk");
+    const cancelEl = $("gModalCancel");
+    const inputEl = $("gModalInput");
+    if (!modal || !okEl || !cancelEl || !inputEl) return;
+    okEl.addEventListener("click", () => {
+      const value = inputEl.hidden ? true : inputEl.value;
+      closeDialog(value);
+    });
+    cancelEl.addEventListener("click", () => closeDialog(null));
+    modal.addEventListener("click", (ev) => {
+      if (ev.target === modal) closeDialog(null);
+    });
   }
 
   /* ------------------------------------------------------------------ *
@@ -500,8 +613,8 @@
   }
 
   function baseScale(n) {
-    if (n.layer === 2) return 3.4;
-    if (n.layer === 3) return 7.4;
+    if (n.layer === 2) return n.__size || 3.4;
+    if (n.layer === 3) return n.__size || 7.4;
     return 1;
   }
   function stateScale(n, vis) {
@@ -509,7 +622,17 @@
     if (vis === "hi") s = n.layer === 3 ? 1.55 : n.layer === 2 ? 1.45 : 1.12;
     else if (vis === "dim") s = n.layer === 3 ? 0.7 : n.layer === 2 ? 0.74 : 0.85;
     else if (vis === "ghost") s = n.layer === 3 ? 0.55 : n.layer === 2 ? 0.5 : 0.65;
-    if (state.lod && n.layer === 3) s *= 0.7;
+    return s;
+  }
+  function lodScale(n) {
+    if (n.__lod === "far") return 0.74;
+    if (n.__lod === "near") return 1.1;
+    return 1;
+  }
+  function nodeScale(n, vis) {
+    const stateVis = vis || n.__vis || "normal";
+    let s = baseScale(n) * stateScale(n, stateVis) * lodScale(n);
+    if (state.lod && n.layer === 3 && stateVis === "normal") s *= 0.8;
     return s;
   }
   function setObjectScale(obj, n, s) {
@@ -526,7 +649,7 @@
     const t = MAT.l2[n.type] ? n.type : "person";
     if (vis === "ghost") return MAT.l2ghost[t];
     if (vis === "hi") return MAT.l2hi[t];
-    if (vis === "dim") return MAT.l2dim[t];
+    if (vis === "dim" || n.__lod === "far") return MAT.l2dim[t];
     return MAT.l2[t];
   }
   function spMaterialFor(n, vis) {
@@ -536,7 +659,7 @@
     const t = MAT.sp[n.type] ? n.type : "person";
     if (vis === "ghost") return MAT.spghost[t];
     if (vis === "hi") return MAT.sphi[t];
-    if (vis === "dim") return MAT.spdim[t];
+    if (vis === "dim" || n.__lod === "far") return MAT.spdim[t];
     return MAT.sp[t];
   }
 
@@ -568,6 +691,1779 @@
       if (parts.orbit1) { parts.orbit1.material = MAT.rootOrbit; parts.orbit1.visible = showOrbit; }
       if (parts.orbit2) { parts.orbit2.material = MAT.rootOrbit; parts.orbit2.visible = showOrbit; }
     }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * cluster folding
+   * ------------------------------------------------------------------ */
+
+  function clusterKeyOf(n) {
+    if (!n || n.layer < 2 || state.clusterMode === "off") return null;
+    if (state.clusterMode === "type") return "type|" + (n.type || "note");
+    if (state.clusterMode === "community") {
+      return "community|" + (n.community || ("unlinked:" + (n.type || "note")));
+    }
+    return null;
+  }
+
+  function clusterNameOf(cluster) {
+    if (state.clusterMode === "type") return typeLabel(cluster.type) + "簇";
+    return cluster.label || "未聚类";
+  }
+
+  function ensureClusters() {
+    if (!scope) return;
+    if (state.clusterMode === "off") {
+      scope.__clusters = null;
+      scope.__hubIds = null;
+      clustersDirty = false;
+      return;
+    }
+    if (!clustersDirty && scope.__clusters && scope.__hubIds) return;
+    clustersDirty = false;
+    const map = new Map();
+    const hubs = [];
+    for (const n of scope.nodes) {
+      if (n.layer < 2 || isBaseBlocked(n)) continue;
+      if (n.layer === 2) hubs.push(n);
+      const key = clusterKeyOf(n);
+      if (!key) continue;
+      let cluster = map.get(key);
+      if (!cluster) {
+        cluster = {
+          key,
+          type: n.type || "note",
+          label: n.communityLabel || typeLabel(n.type),
+          nodes: [],
+          count: 0,
+          imp: 0,
+        };
+        map.set(key, cluster);
+      }
+      cluster.nodes.push(n);
+      cluster.count++;
+      cluster.imp += Number(n.importance) || 0;
+      if (state.clusterMode === "community" && n.communityLabel) cluster.label = n.communityLabel;
+    }
+    hubs.sort((a, b) => (Number(b.importance) || 0) - (Number(a.importance) || 0)
+      || (Number(b.degree) || 0) - (Number(a.degree) || 0)
+      || String(a.id).localeCompare(String(b.id)));
+    scope.__clusters = map;
+    scope.__hubIds = new Set(hubs.slice(0, HUB_NODE_LIMIT).map((n) => n.id));
+  }
+
+  function isHubNode(n) {
+    if (!n) return false;
+    if (n.layer <= 1) return true;
+    if (scope && state.clusterMode !== "off" && !scope.__hubIds) ensureClusters();
+    return !!(scope && scope.__hubIds && scope.__hubIds.has(n.id));
+  }
+
+  function ensureClusterRoot() {
+    if (!graph) return null;
+    if (!clusterRoot) {
+      const scene = graph.scene && graph.scene();
+      if (!scene) return null;
+      clusterRoot = new THREE.Group();
+      scene.add(clusterRoot);
+    }
+    return clusterRoot;
+  }
+
+  function createClusterObject(key, cluster) {
+    const root = ensureClusterRoot();
+    if (!root) return null;
+    const group = new THREE.Group();
+    const radius = clamp(18 + Math.sqrt(cluster.count) * 2.4, 18, 72);
+    const color = typeColor(cluster.type);
+    const shellMat = new THREE.MeshBasicMaterial({
+      color, transparent: true, opacity: 0.2, depthWrite: false, blending: blendMode(),
+    });
+    const shell = new THREE.Mesh(GEO.sphere, shellMat);
+    shell.scale.setScalar(radius);
+    const glowMat = new THREE.SpriteMaterial({
+      map: TEX.glow, color, transparent: true, opacity: 0.32,
+      blending: blendMode(), depthWrite: false, depthTest: true, sizeAttenuation: true,
+    });
+    const glow = new THREE.Sprite(glowMat);
+    glow.scale.set(radius * 3.2, radius * 3.2, 1);
+    group.add(shell, glow);
+    group.userData = {
+      clusterKey: key,
+      radius,
+      materials: [shellMat, glowMat],
+      expanded: false,
+    };
+    root.add(group);
+    clusterObjects.set(key, group);
+    return group;
+  }
+
+  function disposeClusterObject(key) {
+    const group = clusterObjects.get(key);
+    if (!group) return;
+    if (group.parent) group.parent.remove(group);
+    for (const mat of group.userData.materials || []) {
+      try { mat.dispose(); } catch (_) { /* ignore */ }
+    }
+    clusterObjects.delete(key);
+  }
+
+  function syncClusterObjects(forceRebuild) {
+    const root = ensureClusterRoot();
+    if (!root) return;
+    const active = !!(scope && state.clusterMode !== "off" && state.view === "galaxy");
+    root.visible = active;
+    if (!active) {
+      for (const key of [...clusterObjects.keys()]) disposeClusterObject(key);
+      return;
+    }
+    ensureClusters();
+    const clusters = scope.__clusters || new Map();
+    if (forceRebuild) {
+      for (const key of [...clusterObjects.keys()]) disposeClusterObject(key);
+    } else {
+      for (const key of [...clusterObjects.keys()]) {
+        if (!clusters.has(key)) disposeClusterObject(key);
+      }
+    }
+    for (const [key, cluster] of clusters) {
+      if (!clusterObjects.has(key)) createClusterObject(key, cluster);
+    }
+    updateClusterStyles();
+    updateClusterPositionsNow();
+  }
+
+  function updateClusterStyles() {
+    ensureClusters();
+    const clusters = (scope && scope.__clusters) || new Map();
+    for (const [key, group] of clusterObjects) {
+      const cluster = clusters.get(key);
+      if (!cluster) continue;
+      const expanded = state.expandedClusters.has(key);
+      group.userData.expanded = expanded;
+      const color = typeColor(cluster.type);
+      const [shellMat, glowMat] = group.userData.materials || [];
+      if (shellMat) {
+        shellMat.color.set(color);
+        shellMat.opacity = expanded ? 0.07 : 0.2;
+        shellMat.blending = blendMode();
+      }
+      if (glowMat) {
+        glowMat.color.set(color);
+        glowMat.opacity = expanded ? 0.14 : 0.32;
+        glowMat.blending = blendMode();
+      }
+      group.scale.setScalar(expanded ? 0.84 : 1);
+    }
+  }
+
+  function updateClusterPositionsNow() {
+    if (!scope || state.clusterMode === "off" || !scope.__clusters) return;
+    for (const [key, group] of clusterObjects) {
+      const cluster = scope.__clusters.get(key);
+      if (!cluster || !cluster.nodes.length) continue;
+      let x = 0, y = 0, z = 0;
+      for (const n of cluster.nodes) {
+        x += n.x || 0;
+        y += n.y || 0;
+        z += n.z || 0;
+      }
+      const inv = 1 / cluster.nodes.length;
+      group.position.set(x * inv, y * inv, z * inv);
+    }
+  }
+
+  function updateClusterPositions(now) {
+    if (!scope || state.clusterMode === "off" || !clusterObjects.size) return;
+    if (now - lastClusterT < 140) return;
+    lastClusterT = now;
+    updateClusterPositionsNow();
+  }
+
+  function expandClusterOfNode(n) {
+    if (!n || state.clusterMode === "off" || n.layer < 2) return false;
+    ensureClusters();
+    if (isHubNode(n)) return false;
+    const key = clusterKeyOf(n);
+    if (!key || state.expandedClusters.has(key)) return false;
+    state.expandedClusters.add(key);
+    syncClusterObjects(true);
+    labelsDirty = true;
+    return true;
+  }
+
+  function toggleCluster(key, forceExpanded) {
+    if (!scope || !key || state.clusterMode === "off") return;
+    ensureClusters();
+    const cluster = scope.__clusters && scope.__clusters.get(key);
+    if (!cluster) return;
+    const expanded = forceExpanded != null ? !!forceExpanded : !state.expandedClusters.has(key);
+    if (expanded) state.expandedClusters.add(key);
+    else state.expandedClusters.delete(key);
+    if (!expanded) {
+      const selected = state.selectedId ? nodeById.get(state.selectedId) : null;
+      if (selected && clusterKeyOf(selected) === key && !isHubNode(selected)) {
+        state.selectedId = null;
+        state.selectedEdge = null;
+        state.subgraphCenter = null;
+        drawer.classList.remove("open");
+      }
+    }
+    syncClusterObjects(true);
+    labelsDirty = true;
+    rebuildPrunedEdges();
+    applyEdgePolicy();
+    const name = truncate(clusterNameOf(cluster), 20);
+    showToast(expanded ? `已展开簇：${name}（${cluster.count}）` : `已收起簇：${name}`);
+  }
+
+  function setClusterMode(mode) {
+    const next = mode === "community" || mode === "type" ? mode : "off";
+    if (next === state.clusterMode) return;
+    state.clusterMode = next;
+    state.expandedClusters = new Set();
+    clustersDirty = true;
+    closePickMenu();
+    hidePickTip();
+    resetLabelPool();
+    if (state.clusterMode === "off") {
+      for (const key of [...clusterObjects.keys()]) disposeClusterObject(key);
+      if (clusterRoot) clusterRoot.visible = false;
+      if (scope) { scope.__clusters = null; scope.__hubIds = null; }
+      labelsDirty = true;
+      rebuildPrunedEdges();
+      applyEdgePolicy();
+      showToast("已关闭聚类折叠");
+      return;
+    }
+    ensureClusters();
+    syncClusterObjects(true);
+    labelsDirty = true;
+    rebuildPrunedEdges();
+    applyEdgePolicy();
+    const count = scope && scope.__clusters ? scope.__clusters.size : 0;
+    showToast(`聚类折叠：${state.clusterMode === "type" ? "按类型" : "按聚类"} · ${count} 个簇（点击球体展开）`);
+  }
+
+  /* ------------------------------------------------------------------ *
+   * deterministic community partitions
+   * ------------------------------------------------------------------ */
+
+  function partitionActive() {
+    return state.layoutMode === "community";
+  }
+
+  function partitionSignature() {
+    if (!scope) return "";
+    const viewKey = scope.overview
+      ? "ov:" + (scope.overview.limit || "") + ":" + scope.nodes.length
+      : "full:" + scope.nodes.length;
+    return [state.layoutMode, scope.id, viewKey].join("|");
+  }
+
+  function partitionRegionColor(index) {
+    const colors = [palette.p1, palette.p2, palette.p3, palette.p4, palette.p5];
+    return colors[index % colors.length] || palette.accent;
+  }
+
+  function buildPartitionGroups() {
+    const groups = new Map();
+    for (const n of scope.nodes) {
+      if (n.layer < 2) continue;
+      const key = String(n.community || "unlinked");
+      let region = groups.get(key);
+      if (!region) {
+        region = { key, label: n.communityLabel || key, nodes: [] };
+        groups.set(key, region);
+      }
+      region.nodes.push(n);
+    }
+    return [...groups.values()].sort((a, b) => String(a.key).localeCompare(String(b.key)));
+  }
+
+  function assignPartitionTargets(regions) {
+    if (!scope || !regions) return;
+    for (const n of scope.nodes) {
+      if (n.layer === 0) {
+        n.__tx = 0; n.__tz = 0; n.__ty = 0;
+        n.__2tx = 0; n.__2ty = 0;
+        delete n.__prx0; delete n.__prx1; delete n.__pry0; delete n.__pry1;
+        continue;
+      }
+      if (n.layer === 1) {
+        const a = typeAngle(n.type, 0.16);
+        const r = 72;
+        const x = Math.cos(a) * r, y = Math.sin(a) * r;
+        n.__tx = x; n.__tz = y; n.__ty = 0;
+        n.__2tx = x; n.__2ty = y;
+        delete n.__prx0; delete n.__prx1; delete n.__pry0; delete n.__pry1;
+        continue;
+      }
+    }
+    for (const region of regions) {
+      const arr = region.nodes;
+      const total = Math.max(1, arr.length);
+      for (let i = 0; i < arr.length; i++) {
+        const n = arr[i];
+        // deterministic sunflower packing inside the region bounds.
+        const angle = i * 2.399963229728653;
+        const radius = Math.sqrt((i + 0.5) / total);
+        const u = clamp(0.5 + 0.44 * radius * Math.cos(angle), 0, 1);
+        const v = clamp(0.5 + 0.44 * radius * Math.sin(angle), 0, 1);
+        const x = region.x0 + u * region.width;
+        const y = region.y0 + v * region.height;
+        n.__2tx = x; n.__2ty = y;
+        n.__tx = x; n.__tz = y; n.__ty = (hash(n.id + "|py") - 0.5) * 42;
+        n.__prx0 = region.x0; n.__prx1 = region.x1;
+        n.__pry0 = region.y0; n.__pry1 = region.y1;
+      }
+    }
+  }
+
+  function rebuildPartitions() {
+    if (!scope || !partitionActive()) {
+      if (scope) { scope.__partitions = null; scope.__partitionSig = ""; }
+      return [];
+    }
+    const list = buildPartitionGroups();
+    if (!list.length) {
+      scope.__partitions = [];
+      scope.__partitionSig = partitionSignature();
+      return [];
+    }
+    const count = list.length;
+    const cols = Math.max(1, Math.ceil(Math.sqrt(count)));
+    const rows = Math.max(1, Math.ceil(count / cols));
+    const cellW = 228;
+    const cellH = 174;
+    const pad = 10;
+    const regions = list.map((item, i) => {
+      const row = Math.floor(i / cols);
+      const col = i % cols;
+      const rowItems = row === rows - 1 ? Math.min(cols, count - row * cols) : cols;
+      const cx = (col - (rowItems - 1) / 2) * cellW;
+      const cy = (row - (rows - 1) / 2) * cellH;
+      const x0 = cx - cellW / 2 + pad;
+      const x1 = cx + cellW / 2 - pad;
+      const y0 = cy - cellH / 2 + pad;
+      const y1 = cy + cellH / 2 - pad;
+      return {
+        key: item.key,
+        label: item.label,
+        color: partitionRegionColor(i),
+        index: i,
+        nodes: item.nodes.slice().sort((a, b) => a.id.localeCompare(b.id)),
+        count: item.nodes.length,
+        x0, x1, y0, y1, cx, cy,
+        width: x1 - x0,
+        height: y1 - y0,
+      };
+    });
+    scope.__partitions = regions;
+    scope.__partitionSig = partitionSignature();
+    assignPartitionTargets(regions);
+    return regions;
+  }
+
+  function ensurePartitions() {
+    if (!scope || !partitionActive()) return null;
+    const sig = partitionSignature();
+    if (!scope.__partitions || scope.__partitionSig !== sig) return rebuildPartitions();
+    return scope.__partitions;
+  }
+
+  function ensurePartitionTargets() {
+    if (!scope || !partitionActive()) return null;
+    const regions = ensurePartitions();
+    if (regions) assignPartitionTargets(regions);
+    return regions;
+  }
+
+  function disposePartitionObjects() {
+    if (!partitionGroup) return;
+    if (partitionGroup.parent) partitionGroup.parent.remove(partitionGroup);
+    partitionGroup.traverse((obj) => {
+      if (obj.geometry) {
+        try { obj.geometry.dispose(); } catch (_) { /* ignore */ }
+      }
+      if (obj.material) {
+        try { obj.material.dispose(); } catch (_) { /* ignore */ }
+      }
+    });
+    partitionGroup = null;
+    partitionGroupSig = "";
+  }
+
+  function buildPartitionObjects(regions, sig) {
+    if (!graph || !graph.scene) return;
+    const scene = graph.scene();
+    if (!scene) return;
+    disposePartitionObjects();
+    const group = new THREE.Group();
+    group.name = "partitions";
+    for (const region of regions) {
+      const width = Math.max(1, region.width);
+      const height = Math.max(1, region.height);
+      const planeGeo = new THREE.PlaneGeometry(width, height);
+      const planeMat = new THREE.MeshBasicMaterial({
+        color: region.color, transparent: true, opacity: 0.06, depthWrite: false,
+        side: THREE.DoubleSide, blending: blendMode(),
+      });
+      const plane = new THREE.Mesh(planeGeo, planeMat);
+      plane.rotation.x = -Math.PI / 2;
+      plane.position.set(region.cx, -6, region.cy);
+      group.add(plane);
+      const corners = [
+        new THREE.Vector3(region.x0, 0, region.y0),
+        new THREE.Vector3(region.x1, 0, region.y0),
+        new THREE.Vector3(region.x1, 0, region.y1),
+        new THREE.Vector3(region.x0, 0, region.y1),
+      ];
+      const lineGeo = new THREE.BufferGeometry().setFromPoints(corners);
+      const lineMat = new THREE.LineBasicMaterial({ color: region.color, transparent: true, opacity: 0.34 });
+      group.add(new THREE.LineLoop(lineGeo, lineMat));
+    }
+    scene.add(group);
+    partitionGroup = group;
+    partitionGroupSig = sig;
+  }
+
+  function syncPartitionObjects(force) {
+    if (is2DMode() || !graph || !graph.scene) {
+      if (partitionGroup) partitionGroup.visible = false;
+      return;
+    }
+    const active = !!(scope && partitionActive() && state.view !== "focus" && state.view !== "timeline");
+    if (!active) {
+      if (partitionGroup) partitionGroup.visible = false;
+      return;
+    }
+    const regions = ensurePartitions();
+    if (!regions || !regions.length) {
+      if (partitionGroup) partitionGroup.visible = false;
+      return;
+    }
+    const sig = scope.__partitionSig + "|" + effectiveTheme();
+    if (!partitionGroup || partitionGroupSig !== sig || force) {
+      buildPartitionObjects(regions, sig);
+    }
+    if (partitionGroup) partitionGroup.visible = true;
+  }
+
+  /* ------------------------------------------------------------------ *
+   * true 2D view (independent canvas renderer + planar force layout)
+   * ------------------------------------------------------------------ */
+
+  function is2DMode() {
+    return state.mode === "2d";
+  }
+
+  function init2D() {
+    if (twoD) return twoD;
+    const root = $("graph2d");
+    const canvas = $("graph2dCanvas");
+    if (!root || !canvas) return null;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    twoD = {
+      root,
+      canvas,
+      ctx,
+      width: 0,
+      height: 0,
+      dpr: 1,
+      cam: { x: 0, y: 0, scale: 0.85 },
+      camAnim: null,
+      simActive: false,
+      simAlpha: 0,
+      needsRender: false,
+      labelsBuiltAt: 0,
+      labelsSig: "",
+      labelsCamSig: "",
+      pickFrame: 0,
+      pointerDown: null,
+      dragging: false,
+      dragLast: null,
+      pointers: new Map(),
+      pinch: null,
+      closedMenuOnDown: false,
+      hoverCandidates: [],
+    };
+    bind2DEvents(twoD);
+    sync2DSize();
+    return twoD;
+  }
+
+  function sync2DSize() {
+    const d = twoD;
+    if (!d) return;
+    const host = $("graph2d");
+    const width = Math.max(280, Math.round((host && host.clientWidth) || window.innerWidth));
+    const height = Math.max(280, Math.round((host && host.clientHeight) || window.innerHeight));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (d.width !== width || d.height !== height || d.dpr !== dpr) {
+      d.width = width;
+      d.height = height;
+      d.dpr = dpr;
+      d.canvas.width = Math.round(width * dpr);
+      d.canvas.height = Math.round(height * dpr);
+      labelsDirty = true;
+      d.needsRender = true;
+    }
+  }
+
+  function twoDCenterY() {
+    return (twoD ? twoD.height : window.innerHeight) * 0.5 + 20;
+  }
+
+  function worldToScreen2D(wx, wy) {
+    const d = twoD;
+    if (!d) return { x: 0, y: 0 };
+    return {
+      x: d.width * 0.5 + ((wx || 0) - d.cam.x) * d.cam.scale,
+      y: twoDCenterY() + ((wy || 0) - d.cam.y) * d.cam.scale,
+    };
+  }
+
+  function screenToWorld2D(sx, sy) {
+    const d = twoD;
+    if (!d) return { x: 0, y: 0 };
+    return {
+      x: d.cam.x + (sx - d.width * 0.5) / d.cam.scale,
+      y: d.cam.y + (sy - twoDCenterY()) / d.cam.scale,
+    };
+  }
+
+  function schedule2DRender() {
+    if (twoD) twoD.needsRender = true;
+  }
+
+  function animate2DCamera(x, y, scale, ms = 0) {
+    const d = twoD;
+    if (!d) return;
+    const wantedScale = clamp(scale, TWO_D_MIN_SCALE, TWO_D_MAX_SCALE);
+    if (!ms || ms <= 0) {
+      d.cam.x = x;
+      d.cam.y = y;
+      d.cam.scale = wantedScale;
+      d.camAnim = null;
+      labelsDirty = true;
+      d.needsRender = true;
+      return;
+    }
+    d.camAnim = {
+      sx: d.cam.x, sy: d.cam.y, ss: d.cam.scale,
+      ex: x, ey: y, es: wantedScale,
+      start: performance.now(), ms,
+    };
+    d.needsRender = true;
+  }
+
+  function update2DCameraAnim(now) {
+    const d = twoD;
+    if (!d || !d.camAnim) return false;
+    const a = d.camAnim;
+    const t = clamp((now - a.start) / Math.max(1, a.ms), 0, 1);
+    const e = 1 - Math.pow(1 - t, 3);
+    d.cam.x = a.sx + (a.ex - a.sx) * e;
+    d.cam.y = a.sy + (a.ey - a.sy) * e;
+    d.cam.scale = a.ss + (a.es - a.ss) * e;
+    labelsDirty = true;
+    if (t >= 1) d.camAnim = null;
+    d.needsRender = true;
+    return true;
+  }
+
+  function fit2DCamera(animate = false) {
+    const d = init2D();
+    if (!d || !scope) return;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    let count = 0;
+    for (const n of scope.nodes) {
+      if (isBlocked(n)) continue;
+      const x = Number.isFinite(n.__2x) ? n.__2x : null;
+      const y = Number.isFinite(n.__2y) ? n.__2y : null;
+      if (x == null || y == null) continue;
+      minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+      minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+      count++;
+    }
+    if (!count) {
+      animate2DCamera(0, 0, 0.85, animate ? 400 : 0);
+      return;
+    }
+    const padX = 120, padY = 150;
+    const bw = Math.max(80, maxX - minX + padX * 2);
+    const bh = Math.max(80, maxY - minY + padY * 2);
+    const scale = clamp(Math.min(d.width / bw, d.height / bh), 0.12, 2.6);
+    animate2DCamera((minX + maxX) / 2, (minY + maxY) / 2, scale, animate ? 480 : 0);
+  }
+
+  function free2DLayoutTarget(n) {
+    if (n.layer === 0) return [0, 0];
+    if (n.layer === 1) {
+      const a = typeAngle(n.type, 0.16);
+      return [Math.cos(a) * 165, Math.sin(a) * 165];
+    }
+    if (n.layer === 2) {
+      const a = typeAngle(n.type, 0.16 + (hash(n.id + "|2a") - 0.5) * 0.66);
+      const r = 250 + (hash(n.id + "|2r") - 0.5) * 86;
+      return [Math.cos(a) * r, Math.sin(a) * r];
+    }
+    const baseAngle = n.entityId
+      ? typeAngle(n.type, 0.16 + (hash(n.entityId + "|2a") - 0.5) * 0.66)
+      : typeAngle(n.type, 0.16);
+    const spread = n.loose ? 1.05 : 0.5;
+    const a = baseAngle + (hash(n.id + "|2a") - 0.5) * spread;
+    const r = 342 + (hash(n.id + "|2r") - 0.5) * 126;
+    return [Math.cos(a) * r, Math.sin(a) * r];
+  }
+
+  function computeFree2DTargets() {
+    for (const n of scope.nodes) {
+      const pos = free2DLayoutTarget(n);
+      n.__2tx = pos[0];
+      n.__2ty = pos[1];
+      n.__2fx = 0;
+      n.__2fy = 0;
+    }
+  }
+
+  function seed2DPositions() {
+    for (const n of scope.nodes) {
+      const tx = Number.isFinite(n.__2tx) ? n.__2tx : 0;
+      const ty = Number.isFinite(n.__2ty) ? n.__2ty : 0;
+      const jitter = n.layer <= 1 ? 0 : 10;
+      n.__2x = tx + (hash(n.id + "|2sx") - 0.5) * jitter;
+      n.__2y = ty + (hash(n.id + "|2sy") - 0.5) * jitter;
+      n.__2vx = 0;
+      n.__2vy = 0;
+      n.__2fx = 0;
+      n.__2fy = 0;
+    }
+  }
+
+  function twoDLayoutKey() {
+    if (!scope) return "";
+    const overviewKey = scope.overview ? "ov:" + (scope.overview.limit || "") + ":" + scope.nodes.length : "full:" + scope.nodes.length;
+    return [scope.id, state.view, state.layoutMode || "force", overviewKey, state.focusHops,
+      state.view === "focus" ? (state.selectedId || "") : ""].join("|");
+  }
+
+  function setup2DGalaxyLayout(force = false) {
+    const d = init2D();
+    if (!d || !scope) return;
+    const key = twoDLayoutKey();
+    if (!force && scope.__layout2DKey === key) {
+      d.needsRender = true;
+      labelsDirty = true;
+      return;
+    }
+    scope.__layout2DKey = key;
+    if (partitionActive()) ensurePartitionTargets();
+    else computeFree2DTargets();
+    seed2DPositions();
+    d.simAlpha = 0.9;
+    d.simActive = true;
+    d.needsRender = true;
+    labelsDirty = true;
+    for (let i = 0; i < 8; i++) tick2DSimulation();
+  }
+
+  function tick2DSimulation() {
+    const d = twoD;
+    if (!d || !scope || !d.simActive) return;
+    const alpha = d.simAlpha;
+    const nodes = scope.nodes;
+    if (alpha < 0.015) {
+      d.simActive = false;
+      d.simAlpha = 0;
+      return;
+    }
+    for (const n of nodes) { n.__2fx = 0; n.__2fy = 0; }
+
+    if (!partitionActive()) {
+      for (const edge of scope.edges) {
+        if (scope.__prunedEdgeIds && !scope.__prunedEdgeIds.has(edge.id)) continue;
+        const a = nodeById.get(endId(edge.source));
+        const b = nodeById.get(endId(edge.target));
+        if (!a || !b) continue;
+        const dx = (b.__2x || 0) - (a.__2x || 0);
+        const dy = (b.__2y || 0) - (a.__2y || 0);
+        const dist = Math.hypot(dx, dy) || 0.001;
+        const rest = edge.kind === "relation" ? 112
+          : edge.kind === "layer" ? (edge.layer === 1 ? 108 : 46)
+          : edge.kind === "loose" ? 30 : 24;
+        const strength = edge.kind === "relation" ? 0.034
+          : edge.kind === "layer" ? 0.045 : 0.026;
+        const pull = ((dist - rest) / dist) * strength * alpha;
+        const fx = dx * pull, fy = dy * pull;
+        if (a.layer !== 0) { a.__2fx += fx; a.__2fy += fy; }
+        if (b.layer !== 0) { b.__2fx -= fx; b.__2fy -= fy; }
+      }
+    }
+
+    const partition = partitionActive();
+    for (const n of nodes) {
+      if (n.layer === 0) continue;
+      const k = partition ? 0.2 * alpha
+        : n.layer === 1 ? 0.055 * alpha : 0.012 * alpha;
+      n.__2fx += ((n.__2tx || 0) - (n.__2x || 0)) * k;
+      n.__2fy += ((n.__2ty || 0) - (n.__2y || 0)) * k;
+    }
+
+    const cell = 64;
+    const grid = new Map();
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      const gx = Math.floor((n.__2x || 0) / cell);
+      const gy = Math.floor((n.__2y || 0) / cell);
+      const key = gx + "|" + gy;
+      let bucket = grid.get(key);
+      if (!bucket) { bucket = []; grid.set(key, bucket); }
+      bucket.push(i);
+    }
+    for (let i = 0; i < nodes.length; i++) {
+      const a = nodes[i];
+      if (a.layer === 0) continue;
+      const ax = a.__2x || 0, ay = a.__2y || 0;
+      const gx = Math.floor(ax / cell), gy = Math.floor(ay / cell);
+      let checked = 0;
+      outer:
+      for (let ox = -1; ox <= 1; ox++) {
+        for (let oy = -1; oy <= 1; oy++) {
+          const bucket = grid.get((gx + ox) + "|" + (gy + oy));
+          if (!bucket) continue;
+          for (let k = 0; k < bucket.length; k++) {
+            const j = bucket[k];
+            if (j <= i) continue;
+            const b = nodes[j];
+            let dx = (b.__2x || 0) - ax;
+            let dy = (b.__2y || 0) - ay;
+            let dist2 = dx * dx + dy * dy;
+            if (dist2 > cell * cell * 2.25) continue;
+            if (dist2 < 0.01) {
+              dx = (hash(a.id + "|" + b.id) - 0.5) * 2 + 0.1;
+              dy = (hash(b.id + "|" + a.id) - 0.5) * 2 + 0.1;
+              dist2 = dx * dx + dy * dy;
+            }
+            const dist = Math.sqrt(Math.max(0.0001, dist2));
+            const charge = (partition ? 26 : 120) * alpha;
+            const rep = charge / Math.max(dist2, 36);
+            const rfx = (dx / dist) * rep;
+            const rfy = (dy / dist) * rep;
+            if (a.layer !== 0) { a.__2fx -= rfx; a.__2fy -= rfy; }
+            if (b.layer !== 0) { b.__2fx += rfx; b.__2fy += rfy; }
+            const ra = a.layer === 3 ? 4.4 : a.layer === 2 ? 6.4 : 14;
+            const rb = b.layer === 3 ? 4.4 : b.layer === 2 ? 6.4 : 14;
+            const minD = ra + rb;
+            if (dist < minD) {
+              const push = ((minD - dist) / dist) * 0.5;
+              if (a.layer !== 0) { a.__2fx -= dx * push; a.__2fy -= dy * push; }
+              if (b.layer !== 0) { b.__2fx += dx * push; b.__2fy += dy * push; }
+            }
+            checked++;
+            if (checked >= 120) break outer;
+          }
+        }
+      }
+    }
+
+    const damping = 0.78;
+    for (const n of nodes) {
+      if (n.layer === 0) {
+        n.__2x = 0; n.__2y = 0; n.__2vx = 0; n.__2vy = 0;
+        continue;
+      }
+      n.__2vx = clamp(((n.__2vx || 0) + (n.__2fx || 0)) * damping, -26, 26);
+      n.__2vy = clamp(((n.__2vy || 0) + (n.__2fy || 0)) * damping, -26, 26);
+      n.__2x = (n.__2x || 0) + n.__2vx;
+      n.__2y = (n.__2y || 0) + n.__2vy;
+      if (partition && n.layer >= 2 && n.__prx0 != null) {
+        n.__2x = clamp(n.__2x, n.__prx0, n.__prx1);
+        n.__2y = clamp(n.__2y, n.__pry0, n.__pry1);
+      }
+    }
+    d.simAlpha = alpha * (partitionActive() ? 0.9 : 0.93);
+    if (d.simAlpha < 0.015) {
+      d.simActive = false;
+      d.simAlpha = 0;
+    }
+    d.needsRender = true;
+    labelsDirty = true;
+  }
+
+  function setup2DFocusLayout(startId, hopMap, hopLimit) {
+    const d = init2D();
+    if (!d || !scope) return;
+    scope.__layout2DKey = "";
+    d.simActive = false;
+    d.simAlpha = 0;
+    const groups = [[], [], []];
+    const rest = [];
+    for (const n of scope.nodes) {
+      const h = hopMap.get(n.id);
+      if (h === 0) groups[0].push(n);
+      else if (h === 1) groups[1].push(n);
+      else if (h === 2) groups[2].push(n);
+      else rest.push(n);
+    }
+    const fix = (n, x, y) => {
+      n.__2tx = x; n.__2ty = y;
+      n.__2x = x; n.__2y = y;
+      n.__2vx = 0; n.__2vy = 0;
+    };
+    const place = (list, radius, spread) => {
+      list.sort((a, b) => a.id.localeCompare(b.id));
+      list.forEach((n, i) => {
+        const angle = (i / Math.max(1, list.length)) * Math.PI * 2 - Math.PI / 2;
+        const r = radius + (hash(n.id + "|2fr") - 0.5) * spread;
+        fix(n, Math.cos(angle) * r, Math.sin(angle) * r);
+      });
+    };
+    groups[0].forEach((n) => fix(n, 0, 0));
+    place(groups[1], 92, 18);
+    if (hopLimit >= 2) {
+      place(groups[2], 196, 30);
+      place(rest, 286, 42);
+    } else {
+      place(rest, 196, 30);
+    }
+    const outer = hopLimit >= 2 ? 350 : 250;
+    const scale = clamp(Math.min(d.width, d.height) / (outer * 2), 0.32, 2.2);
+    animate2DCamera(0, 0, scale, 360);
+    labelsDirty = true;
+    d.needsRender = true;
+  }
+
+  function setup2DTimelineLayout() {
+    const d = init2D();
+    if (!d || !scope) return;
+    scope.__layout2DKey = "";
+    d.simActive = false;
+    d.simAlpha = 0;
+    const points = scope.nodes
+      .filter((n) => n.layer === 3)
+      .sort((a, b) => (a.__timeMs ?? scope.__minMs) - (b.__timeMs ?? scope.__minMs) || a.id.localeCompare(b.id));
+    const pointPos = new Map();
+    const fix = (n, x, y) => {
+      n.__2tx = x; n.__2ty = y;
+      n.__2x = x; n.__2y = y;
+      n.__2vx = 0; n.__2vy = 0;
+    };
+    points.forEach((n) => {
+      const t = normTime(n);
+      const x = -520 + t * 1040;
+      const y = (hash(n.id + "|2tl") - 0.5) * 570;
+      fix(n, x, y);
+      pointPos.set(n.id, { x, y });
+    });
+    for (const n of scope.nodes) {
+      if (n.layer === 2) {
+        const kids = [...(adj.get(n.id) || [])]
+          .map((id) => pointPos.get(id)).filter(Boolean);
+        if (kids.length) {
+          const mx = kids.reduce((sum, item) => sum + item.x, 0) / kids.length;
+          const my = kids.reduce((sum, item) => sum + item.y, 0) / kids.length;
+          fix(n, mx, my);
+        } else {
+          fix(n, -520 + normTime(n) * 1040, (hash(n.id + "|2tl") - 0.5) * 570);
+        }
+      }
+    }
+    const typeNodes = scope.nodes.filter((n) => n.layer === 1).sort((a, b) => a.type.localeCompare(b.type));
+    typeNodes.forEach((n, i) => { fix(n, -460 + i * 230, -360); });
+    for (const n of scope.nodes) {
+      if (n.layer === 0) fix(n, 0, -425);
+    }
+    animate2DCamera(0, -30, clamp(Math.min(d.width / 1320, d.height / 950), 0.24, 1.4), 360);
+    labelsDirty = true;
+    d.needsRender = true;
+  }
+
+  function nodeRadiusWorld2D(n) {
+    if (n.layer === 0) return 13;
+    if (n.layer === 1) return 7.5;
+    const size = baseScale(n);
+    if (n.layer === 2) return 2.8 + (size - 2.3) * 0.85;
+    return 1.55 + (size - 5.0) * 0.33;
+  }
+
+  function nodeScreenRadius2D(n, scale, vis) {
+    const z = clamp(scale || 0.85, TWO_D_MIN_SCALE, TWO_D_MAX_SCALE);
+    let r = nodeRadiusWorld2D(n) * stateScale(n, vis || n.__vis || "normal") * z;
+    if (n.layer === 3 && scope && scope.nodes.length > 600) {
+      // Dense full graphs converge memory dots so edges and entity dots stay readable.
+      r *= clamp(1 - (scope.nodes.length - 600) / 16000, 0.78, 1);
+    }
+    const maxR = n.layer === 0 ? 26 : n.layer === 1 ? 15 : n.layer === 2 ? 10 : 6;
+    return Math.min(r, maxR);
+  }
+
+  function nodeColor2D(n) {
+    if (state.view === "health") {
+      if (n.layer === 3) return n.loose ? palette.danger : palette.muted;
+      if (n.layer === 2) {
+        const flags = n.flags || [];
+        if (flags.includes("review:merge")) return palette.warn;
+        if (n.archived || flags.includes("no-evidence")) return palette.muted;
+      }
+    }
+    return typeColor(n.type);
+  }
+
+  function glowSprite2D(color) {
+    const key = String(color || "");
+    let sprite = glowSpriteCache2D.get(key);
+    if (sprite) return sprite;
+    if (glowSpriteCache2D.size >= 48) glowSpriteCache2D.clear();
+    const size = 64;
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = size;
+    const g = canvas.getContext("2d");
+    if (!g) return null;
+    const [rr, gg, bb] = parseColor(color);
+    const grad = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+    grad.addColorStop(0, `rgba(${rr},${gg},${bb},0.92)`);
+    grad.addColorStop(0.42, `rgba(${rr},${gg},${bb},0.34)`);
+    grad.addColorStop(0.72, `rgba(${rr},${gg},${bb},0.09)`);
+    grad.addColorStop(1, `rgba(${rr},${gg},${bb},0)`);
+    g.fillStyle = grad;
+    g.fillRect(0, 0, size, size);
+    glowSpriteCache2D.set(key, canvas);
+    return canvas;
+  }
+
+  // 2D point halo: small soft falloff, converging when zoomed out or the graph is dense.
+  function nodeGlowProfile2D(n, d, vis) {
+    if (n.layer !== 3) return null;
+    const total = scope ? scope.nodes.length : 0;
+    const density = clamp(1.18 - total / 4400, 0.35, 1);
+    const zoom = clamp((d.cam.scale - 0.25) / 1.15, 0, 1);
+    const strength = density * (0.42 + 0.58 * zoom);
+    const emphasis = vis === "hi" ? 1.35 : vis === "dim" ? 0.55 : vis === "ghost" ? 0.32 : 1;
+    return {
+      radius: 1.05 + 0.32 * strength,
+      alpha: (0.045 + 0.075 * strength) * emphasis,
+    };
+  }
+
+  function clusterCenter2D(cluster) {
+    if (!cluster || !cluster.nodes || !cluster.nodes.length) return { x: 0, y: 0 };
+    let x = 0, y = 0;
+    for (const n of cluster.nodes) { x += n.__2x || 0; y += n.__2y || 0; }
+    const inv = 1 / cluster.nodes.length;
+    return { x: x * inv, y: y * inv };
+  }
+
+  function clusterRadiusWorld2D(cluster) {
+    return clamp(18 + Math.sqrt(cluster ? cluster.count : 1) * 2.4, 18, 72);
+  }
+
+  function collectCandidates2D(cx, cy) {
+    const d = twoD;
+    if (!d || !scope) return [];
+    const nodeHits = [];
+    for (const n of scope.nodes) {
+      if (isBlocked(n)) continue;
+      if (!Number.isFinite(n.__2x) || !Number.isFinite(n.__2y)) continue;
+      const p = worldToScreen2D(n.__2x, n.__2y);
+      if (p.x < -80 || p.x > d.width + 80 || p.y < -80 || p.y > d.height + 80) continue;
+      const r = nodeScreenRadius2D(n, d.cam.scale, n.__vis || "normal");
+      const hitR = Math.max(6, r + 3);
+      const dist = Math.hypot(p.x - cx, p.y - cy);
+      if (dist <= hitR) nodeHits.push({ kind: "node", node: n, dist });
+    }
+    nodeHits.sort((a, b) => a.dist - b.dist);
+
+    const clusterHits = [];
+    if (state.clusterMode !== "off" && state.view === "galaxy" && scope.__clusters) {
+      for (const [key, cluster] of scope.__clusters) {
+        const center = clusterCenter2D(cluster);
+        const p = worldToScreen2D(center.x, center.y);
+        const expanded = state.expandedClusters.has(key);
+        const worldR = clusterRadiusWorld2D(cluster) * (expanded ? 0.84 : 1);
+        const screenR = Math.min(180, worldR * d.cam.scale);
+        if (screenR < 10) continue;
+        const dist = Math.hypot(p.x - cx, p.y - cy);
+        if (dist <= Math.max(20, screenR)) {
+          clusterHits.push({ kind: "cluster", key, cluster, dist });
+        }
+      }
+      clusterHits.sort((a, b) => a.dist - b.dist);
+    }
+
+    const edgeHits = [];
+    for (const e of scope.edges) {
+      if (e.kind === "layer") continue;
+      if (!linkVisibleFor(e)) continue;
+      const a = nodeById.get(endId(e.source));
+      const b = nodeById.get(endId(e.target));
+      if (!a || !b) continue;
+      if (!Number.isFinite(a.__2x) || !Number.isFinite(b.__2x)) continue;
+      const pa = worldToScreen2D(a.__2x, a.__2y);
+      const pb = worldToScreen2D(b.__2x, b.__2y);
+      const dist = distToSegment(cx, cy, pa.x, pa.y, pb.x, pb.y);
+      if (dist <= EDGE_PICK_RADIUS + 1) edgeHits.push({ kind: "edge", edge: e, dist });
+    }
+    edgeHits.sort((a, b) => a.dist - b.dist);
+    return nodeHits.concat(clusterHits, edgeHits);
+  }
+
+  function apply2DPickHover(candidates) {
+    const primary = candidates[0] || null;
+    const hoverId = primary && primary.kind === "node" ? primary.node.id : null;
+    const hoverEdge = primary && primary.kind === "edge" ? primary.edge.id : null;
+    const changed = hoverId !== state.hoverId || hoverEdge !== state.hoverEdge;
+    state.hoverId = hoverId;
+    state.hoverEdge = hoverEdge;
+    if (changed) applyVisuals();
+    updatePickTip(primary, candidates);
+    if (twoD) {
+      twoD.canvas.style.cursor = primary ? "pointer" : (twoD.dragging ? "grabbing" : "grab");
+    }
+  }
+
+  function schedule2DHoverPick(sx, sy) {
+    const d = twoD;
+    if (!d) return;
+    if (d.pickFrame) return;
+    d.pickFrame = requestAnimationFrame(() => {
+      d.pickFrame = 0;
+      if (!twoD || !scope || twoD.dragging || (twoD.pointerDown && twoD.pointerDown.moved)) return;
+      const candidates = collectCandidates2D(sx, sy);
+      twoD.hoverCandidates = candidates;
+      apply2DPickHover(candidates);
+    });
+  }
+
+  function handle2DClick(ev, candidates) {
+    if (!scope || !twoD) return;
+    if (!candidates.length) {
+      closePickMenu();
+      onBackground();
+      return;
+    }
+    if (candidates.length === 1) {
+      activateCandidate(candidates[0]);
+      return;
+    }
+    openPickMenu(candidates, ev.clientX, ev.clientY);
+  }
+
+  function zoom2DAt(localX, localY, factor) {
+    const d = twoD;
+    if (!d) return;
+    const before = screenToWorld2D(localX, localY);
+    const nextScale = clamp(d.cam.scale * factor, TWO_D_MIN_SCALE, TWO_D_MAX_SCALE);
+    d.cam.scale = nextScale;
+    d.cam.x = before.x - (localX - d.width * 0.5) / nextScale;
+    d.cam.y = before.y - (localY - twoDCenterY()) / nextScale;
+    d.camAnim = null;
+    labelsDirty = true;
+    d.needsRender = true;
+  }
+
+  function bind2DEvents(d) {
+    const canvas = d.canvas;
+    canvas.addEventListener("pointerdown", (ev) => {
+      if (ev.button != null && ev.button !== 0 && ev.pointerType === "mouse") return;
+      const menu = $("pickMenu");
+      d.closedMenuOnDown = !!(menu && menu.classList.contains("open"));
+      if (d.closedMenuOnDown) closePickMenu();
+      d.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      d.pointerDown = { x: ev.clientX, y: ev.clientY, t: performance.now(), moved: false };
+      d.dragLast = { x: ev.clientX, y: ev.clientY };
+      if (d.pointers.size === 2) {
+        const pts = [...d.pointers.values()];
+        d.pinch = {
+          dist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y),
+          scale: d.cam.scale,
+        };
+        d.pointerDown.moved = true;
+      }
+      try { canvas.setPointerCapture(ev.pointerId); } catch (_) { /* ignore */ }
+      lastInteraction = performance.now();
+    });
+
+    canvas.addEventListener("pointermove", (ev) => {
+      const rect = canvas.getBoundingClientRect();
+      const localX = ev.clientX - rect.left;
+      const localY = ev.clientY - rect.top;
+      lastPointer = { x: ev.clientX, y: ev.clientY };
+      if (d.pointers.has(ev.pointerId)) d.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      if (d.pinch && d.pointers.size >= 2) {
+        const pts = [...d.pointers.values()];
+        const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        if (d.pinch.dist > 1 && dist > 1) {
+          const midX = (pts[0].x + pts[1].x) / 2 - rect.left;
+          const midY = (pts[0].y + pts[1].y) / 2 - rect.top;
+          const factor = dist / d.pinch.dist / (d.cam.scale / d.pinch.scale || 1);
+          zoom2DAt(midX, midY, factor);
+          d.pinch.dist = dist;
+          d.pinch.scale = d.cam.scale;
+        }
+        return;
+      }
+      if (d.pointerDown) {
+        const dx = ev.clientX - d.pointerDown.x;
+        const dy = ev.clientY - d.pointerDown.y;
+        if (!d.pointerDown.moved && Math.hypot(dx, dy) > 4) {
+          d.pointerDown.moved = true;
+          d.dragging = true;
+          d.root.classList.add("dragging");
+          if (state.hoverId || state.hoverEdge) {
+            state.hoverId = null;
+            state.hoverEdge = null;
+            applyVisuals();
+          }
+          hidePickTip();
+        }
+        if (d.pointerDown.moved) {
+          const mx = ev.clientX - d.dragLast.x;
+          const my = ev.clientY - d.dragLast.y;
+          d.cam.x -= mx / d.cam.scale;
+          d.cam.y -= my / d.cam.scale;
+          d.dragLast = { x: ev.clientX, y: ev.clientY };
+          d.camAnim = null;
+          labelsDirty = true;
+          d.needsRender = true;
+          lastPointer = null;
+          return;
+        }
+      }
+      schedule2DHoverPick(localX, localY);
+    });
+
+    const endPointer = (ev) => {
+      const rect = canvas.getBoundingClientRect();
+      const wasClick = d.pointerDown && !d.pointerDown.moved && !d.closedMenuOnDown;
+      const localX = ev.clientX - rect.left;
+      const localY = ev.clientY - rect.top;
+      d.pointers.delete(ev.pointerId);
+      if (d.pointers.size < 2) d.pinch = null;
+      try { canvas.releasePointerCapture(ev.pointerId); } catch (_) { /* ignore */ }
+      if (d.pointerDown && d.pointerDown.moved) {
+        d.pointerDown = null;
+        d.dragging = false;
+        d.root.classList.remove("dragging");
+        d.closedMenuOnDown = false;
+        canvas.style.cursor = "grab";
+        return;
+      }
+      d.pointerDown = null;
+      d.dragging = false;
+      d.closedMenuOnDown = false;
+      if (ev.type === "pointerup" && wasClick) {
+        const candidates = collectCandidates2D(localX, localY);
+        handle2DClick(ev, candidates);
+      }
+    };
+    canvas.addEventListener("pointerup", endPointer);
+    canvas.addEventListener("pointercancel", endPointer);
+    canvas.addEventListener("pointerleave", () => {
+      if (d.dragging || d.pointerDown) return;
+      lastPointer = null;
+      if (state.hoverId || state.hoverEdge) {
+        state.hoverId = null;
+        state.hoverEdge = null;
+        applyVisuals();
+      }
+      hidePickTip();
+      if (!d.dragging) d.canvas.style.cursor = "grab";
+    });
+    canvas.addEventListener("wheel", (ev) => {
+      ev.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const factor = Math.exp(-ev.deltaY * 0.0012);
+      zoom2DAt(ev.clientX - rect.left, ev.clientY - rect.top, factor);
+      lastInteraction = performance.now();
+    }, { passive: false });
+  }
+
+  function draw2D() {
+    const d = twoD;
+    if (!d || !scope) return;
+    d.needsRender = false;
+    sync2DSize();
+    const ctx = d.ctx;
+    const width = d.width, height = d.height;
+    ctx.setTransform(d.dpr, 0, 0, d.dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    if (partitionActive()) {
+      draw2DPartitions(ctx);
+    }
+
+    const visibleBox = (p) => p.x >= -120 && p.x <= width + 120 && p.y >= -120 && p.y <= height + 120;
+
+    if (state.view === "timeline") {
+      const a = worldToScreen2D(-520, 0);
+      const b = worldToScreen2D(520, 0);
+      ctx.save();
+      ctx.strokeStyle = palette.accent;
+      ctx.globalAlpha = 0.28;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+      ctx.globalAlpha = 0.55;
+      ctx.fillStyle = palette.muted;
+      ctx.font = '10px system-ui, "Segoe UI", sans-serif';
+      ctx.textAlign = "center";
+      ctx.textBaseline = "bottom";
+      for (let i = 0; i <= 4; i++) {
+        const t = i / 4;
+        const wx = -520 + t * 1040;
+        const p = worldToScreen2D(wx, 0);
+        ctx.globalAlpha = 0.25;
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y - 8);
+        ctx.lineTo(p.x, p.y + 8);
+        ctx.stroke();
+        ctx.globalAlpha = 0.55;
+        const ms = scope.__minMs + t * (scope.__maxMs - scope.__minMs);
+        ctx.fillText(new Date(ms).toISOString().slice(0, 10), p.x, p.y - 12);
+      }
+      ctx.restore();
+    }
+
+    const anyHover = !!(state.hoverId || state.hoverEdge);
+    ctx.save();
+    ctx.lineCap = "round";
+    for (const e of scope.edges) {
+      if (!linkVisibleFor(e)) continue;
+      const a = nodeById.get(endId(e.source));
+      const b = nodeById.get(endId(e.target));
+      if (!a || !b) continue;
+      if (!Number.isFinite(a.__2x) || !Number.isFinite(b.__2x)) continue;
+      const pa = worldToScreen2D(a.__2x, a.__2y);
+      const pb = worldToScreen2D(b.__2x, b.__2y);
+      if (!visibleBox(pa) && !visibleBox(pb)) continue;
+      const active = e.id === state.hoverEdge || e.id === state.selectedEdge
+        || a.__vis === "hi" || b.__vis === "hi";
+      const ghost = (a.__vis === "ghost" || b.__vis === "ghost" || a.__vis === "dim" || b.__vis === "dim") && !active;
+      ctx.strokeStyle = active ? palette.accent : (ghost ? mix(palette.muted, palette.bg0, 0.76) : linkColorFor(e));
+      ctx.globalAlpha = active ? 0.85 : (ghost ? 0.16 : (anyHover ? 0.6 : 0.5));
+      ctx.lineWidth = Math.max(0.5, Math.min(3, linkWidthFor(e) * clamp(d.cam.scale * 0.85, 0.6, 1.8)));
+      const dx = pb.x - pa.x, dy = pb.y - pa.y;
+      const len = Math.hypot(dx, dy);
+      const ra = nodeScreenRadius2D(a, d.cam.scale, a.__vis || "normal");
+      const rb = nodeScreenRadius2D(b, d.cam.scale, b.__vis || "normal");
+      ctx.beginPath();
+      if (len > ra + rb + 1) {
+        const ux = dx / len, uy = dy / len;
+        ctx.moveTo(pa.x + ux * ra, pa.y + uy * ra);
+        ctx.lineTo(pb.x - ux * rb, pb.y - uy * rb);
+      } else {
+        ctx.moveTo(pa.x, pa.y);
+        ctx.lineTo(pb.x, pb.y);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    if (state.clusterMode !== "off" && state.view === "galaxy" && scope.__clusters) {
+      ctx.save();
+      for (const [key, cluster] of scope.__clusters) {
+        const center = clusterCenter2D(cluster);
+        const p = worldToScreen2D(center.x, center.y);
+        const expanded = state.expandedClusters.has(key);
+        const r = clusterRadiusWorld2D(cluster) * (expanded ? 0.84 : 1) * d.cam.scale;
+        if (r < 4 || !visibleBox(p)) continue;
+        const color = typeColor(cluster.type);
+        ctx.globalAlpha = expanded ? 0.06 : 0.16;
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = expanded ? 0.22 : 0.5;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([5, 4]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      ctx.restore();
+    }
+
+    const nodes = scope.nodes;
+    for (const n of nodes) {
+      if (isBlocked(n)) continue;
+      if (!Number.isFinite(n.__2x) || !Number.isFinite(n.__2y)) continue;
+      const p = worldToScreen2D(n.__2x, n.__2y);
+      if (!visibleBox(p)) continue;
+      const vis = n.__vis || "normal";
+      const color = nodeColor2D(n);
+      let r = nodeScreenRadius2D(n, d.cam.scale, vis);
+      if (d.cam.scale < 0.5 && n.layer === 3 && vis === "normal") r *= 0.75;
+      if (r < 0.45) continue;
+      const alpha = vis === "ghost" ? 0.18 : vis === "dim" ? 0.42 : 0.92;
+      ctx.globalAlpha = alpha;
+      if (vis === "hi") {
+        ctx.save();
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 8;
+      }
+      if (n.layer === 0) {
+        ctx.fillStyle = palette.accent;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = alpha * 0.55;
+        ctx.strokeStyle = palette.accent2;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r * 1.75, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (n.layer === 1) {
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r * 0.72, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = alpha * 0.7;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r * 1.35, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (n.layer === 2) {
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+        ctx.fill();
+        if (vis === "hi") {
+          ctx.strokeStyle = lighten(color, 0.55);
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+        }
+      } else {
+        const halo = nodeGlowProfile2D(n, d, vis);
+        if (halo) {
+          const sprite = glowSprite2D(color);
+          if (sprite) {
+            const hr = r * halo.radius;
+            ctx.globalAlpha = alpha * halo.alpha;
+            ctx.drawImage(sprite, p.x - hr, p.y - hr, hr * 2, hr * 2);
+            ctx.globalAlpha = alpha;
+          }
+        }
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (vis === "hi") ctx.restore();
+      if (n.id === state.selectedId) {
+        ctx.globalAlpha = 0.9;
+        ctx.strokeStyle = palette.accent;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, Math.max(4, r + 4), 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function draw2DPartitions(ctx) {
+    const d = twoD;
+    if (!d || !scope || !partitionActive()) return;
+    if (state.view === "focus" || state.view === "timeline") return;
+    const regions = ensurePartitions();
+    if (!regions || !regions.length) return;
+    for (const region of regions) {
+      const p0 = worldToScreen2D(region.x0, region.y0);
+      const p1 = worldToScreen2D(region.x1, region.y1);
+      const x = Math.min(p0.x, p1.x);
+      const y = Math.min(p0.y, p1.y);
+      const w = Math.abs(p1.x - p0.x);
+      const h = Math.abs(p1.y - p0.y);
+      if (x > d.width + 60 || y > d.height + 60 || x + w < -60 || y + h < -60) continue;
+      ctx.save();
+      ctx.globalAlpha = 0.075;
+      ctx.fillStyle = region.color;
+      ctx.fillRect(x, y, w, h);
+      ctx.globalAlpha = 0.34;
+      ctx.strokeStyle = region.color;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]);
+      ctx.strokeRect(x, y, w, h);
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+  }
+
+  function selectLabels2D(width, height) {
+    const d = twoD;
+    if (!d) return [];
+    const cam = d.cam;
+    const zoomFactor = clamp(cam.scale / 0.8, 0.35, 1.5);
+    let maxCount = Math.max(8, Math.round(clamp(72 * zoomFactor, 10, 96)));
+    if (state.clusterMode !== "off" && state.view === "galaxy") maxCount = Math.max(maxCount, 48);
+    const candidates = [];
+    const seen = new Set();
+    const project = (x, y) => worldToScreen2D(x, y);
+    const addNode = (n, priority, force = false) => {
+      if (!n || seen.has(n.id) || isBlocked(n)) return;
+      if (!Number.isFinite(n.__2x) || !Number.isFinite(n.__2y)) return;
+      const apparent = baseScale(n) * cam.scale * (n.layer === 0 ? 2.6 : n.layer === 1 ? 1.5 : 1.2);
+      if (!force) {
+        const minApparent = n.layer === 0 ? 0 : n.layer === 1 ? 0.9 : n.layer === 2 ? 1.35 : 2.1;
+        if (apparent < minApparent) return;
+        if (n.layer === 3 && cam.scale < 0.42) return;
+      }
+      const p = project(n.__2x, n.__2y);
+      if (p.x < -100 || p.x > width + 100 || p.y < -60 || p.y > height + 60) return;
+      seen.add(n.id);
+      const major = n.layer <= 1 || n.id === state.hoverId || n.id === state.selectedId;
+      const text = n.layer <= 1 ? nameOf(n) : truncate(nameOf(n), 22);
+      const fontSize = n.layer === 0 ? 13 : n.layer === 1 ? 12 : 11;
+      const nodeR = nodeScreenRadius2D(n, cam.scale, n.__vis || "normal");
+      const lift = n.layer === 0 ? Math.max(14, nodeR + 9)
+        : n.layer === 1 ? Math.max(10, nodeR + 7)
+        : Math.max(6, nodeR + 5);
+      candidates.push({
+        id: n.id,
+        node: n,
+        priority,
+        force,
+        label: text,
+        className: n.layer === 0 ? "root" : (major ? "major" : ""),
+        color: state.view === "health" && n.layer === 3 && n.loose ? palette.danger : typeColor(n.type),
+        lift,
+        boxW: approxLabelWidth(text, fontSize),
+        boxH: n.layer === 0 ? 26 : 18,
+        anchorX: p.x,
+        anchorY: p.y - lift,
+        importance: Number(n.importance) || 0,
+      });
+    };
+
+    const selectedNode = state.selectedId ? nodeById.get(state.selectedId) : null;
+    if (selectedNode) addNode(selectedNode, 100, true);
+    const hoverNode = state.hoverId ? nodeById.get(state.hoverId) : null;
+    if (hoverNode) addNode(hoverNode, 110, true);
+    const activeEdge = edgeById.get(state.hoverEdge || state.selectedEdge || "");
+    if (activeEdge) edgeEnds(activeEdge).forEach((n) => addNode(n, 96, true));
+    if (hoverNode) {
+      let count = 0;
+      for (const id of adj.get(hoverNode.id) || []) {
+        if (count >= 12) break;
+        const nb = nodeById.get(id);
+        if (!nb || nb.layer === 1) continue;
+        addNode(nb, 82, true);
+        count++;
+      }
+    }
+    if (selectedNode) {
+      let count = 0;
+      for (const id of adj.get(selectedNode.id) || []) {
+        if (count >= 8) break;
+        addNode(nodeById.get(id), 68, false);
+        count++;
+      }
+    }
+
+    if (state.query) {
+      const matches = [...state.matches].map((id) => nodeById.get(id)).filter(Boolean);
+      matches.sort((a, b) => a.layer - b.layer || (Number(b.importance) || 0) - (Number(a.importance) || 0));
+      for (const n of matches.slice(0, 40)) addNode(n, 90, true);
+      for (const n of scope.nodes) if (n.layer <= 1) addNode(n, 55, true);
+    } else {
+      for (const n of scope.nodes) if (n.layer <= 1) addNode(n, n.layer === 0 ? 72 : 62, true);
+      let maxImp = 1;
+      for (const n of scope.nodes) if (n.layer >= 2) maxImp = Math.max(maxImp, Number(n.importance) || 0);
+      const ranked = [];
+      for (const n of scope.nodes) {
+        if (n.layer < 2 || isBlocked(n)) continue;
+        const norm = clamp((Number(n.importance) || 0) / maxImp, 0, 1);
+        const degree = Math.min(1, Math.log1p(Number(n.degree) || 0) / 4.5);
+        let priority = (n.layer === 2 ? 18 : 5) + norm * 22 + degree * 8;
+        if (n.id === state.hoverId || n.id === state.selectedId) priority += 100;
+        if (state.matches.has(n.id)) priority += 60;
+        ranked.push({ n, priority });
+      }
+      ranked.sort((a, b) => b.priority - a.priority || String(a.n.id).localeCompare(String(b.n.id)));
+      for (const item of ranked.slice(0, 220)) addNode(item.n, item.priority, false);
+    }
+
+    const regionBaseNames = new Set();
+    if (!state.query && partitionActive() && (state.view === "galaxy" || state.view === "health")) {
+      const regions = ensurePartitions() || [];
+      for (const region of regions) {
+        const p = project(region.cx, region.cy);
+        if (p.x < 0 || p.x > width || p.y < 0 || p.y > height) continue;
+        const rid = "region:" + region.key;
+        if (seen.has(rid)) continue;
+        seen.add(rid);
+        regionBaseNames.add(region.label);
+        const text = truncate(region.label, 14) + " · " + region.count;
+        candidates.push({
+          id: rid,
+          regionKey: region.key,
+          node: null,
+          x: region.cx, y: region.cy,
+          priority: 52 + Math.min(8, Math.log2(Math.max(1, region.count)) * 2),
+          force: false,
+          label: text,
+          className: "region",
+          color: region.color,
+          lift: 0,
+          boxW: approxLabelWidth(text, 10),
+          boxH: LABEL_GRID_H,
+          anchorX: p.x,
+          anchorY: p.y,
+          importance: region.count,
+        });
+      }
+    }
+
+    if (!state.query && state.view !== "timeline" && state.clusterMode !== "off" && state.view === "galaxy" && scope.__clusters) {
+      for (const cluster of scope.__clusters.values()) {
+        // 分区布局下分区标签已经标注了同名聚类，避免 cluster 与 region 标签叠影重复。
+        if (partitionActive() && regionBaseNames.has(clusterNameOf(cluster))) continue;
+        const center = clusterCenter2D(cluster);
+        const p = project(center.x, center.y);
+        if (p.x < 0 || p.x > width || p.y < 0 || p.y > height) continue;
+        const cid = "cluster:" + cluster.key;
+        if (seen.has(cid)) continue;
+        seen.add(cid);
+        const expanded = state.expandedClusters.has(cluster.key);
+        const text = truncate(clusterNameOf(cluster), 14) + " · " + cluster.count + (expanded ? " · 已展开" : "");
+        candidates.push({
+          id: cid,
+          clusterKey: cluster.key,
+          node: null,
+          x: center.x, y: center.y,
+          priority: 42 + Math.min(20, Math.log2(Math.max(1, cluster.count)) * 4),
+          force: false,
+          label: text,
+          className: "cluster",
+          color: typeColor(cluster.type),
+          lift: 0,
+          boxW: approxLabelWidth(text, 10),
+          boxH: LABEL_GRID_H,
+          anchorX: p.x,
+          anchorY: p.y,
+          importance: cluster.imp,
+        });
+      }
+    }
+
+    candidates.sort((a, b) => b.priority - a.priority || b.importance - a.importance || String(a.id).localeCompare(String(b.id)));
+    const rows = new Map();
+    const occupied = (x, y, w, h) => {
+      const c0 = Math.floor((x - w / 2) / LABEL_GRID_W);
+      const c1 = Math.floor((x + w / 2) / LABEL_GRID_W);
+      const r0 = Math.floor((y - h / 2) / LABEL_GRID_H);
+      const r1 = Math.floor((y + h / 2) / LABEL_GRID_H);
+      for (let r = r0; r <= r1; r++) {
+        const set = rows.get(r);
+        if (!set) continue;
+        for (let c = c0; c <= c1; c++) if (set.has(c)) return true;
+      }
+      return false;
+    };
+    const occupy = (x, y, w, h) => {
+      const c0 = Math.floor((x - w / 2) / LABEL_GRID_W);
+      const c1 = Math.floor((x + w / 2) / LABEL_GRID_W);
+      const r0 = Math.floor((y - h / 2) / LABEL_GRID_H);
+      const r1 = Math.floor((y + h / 2) / LABEL_GRID_H);
+      for (let r = r0; r <= r1; r++) {
+        let set = rows.get(r);
+        if (!set) { set = new Set(); rows.set(r, set); }
+        for (let c = c0; c <= c1; c++) set.add(c);
+      }
+    };
+    const accepted = [];
+    for (const candidate of candidates) {
+      const isRegion = candidate.className.indexOf("region") >= 0;
+      if (accepted.length >= maxCount && !candidate.force && !isRegion) break;
+      if (isRegion) {
+        if (candidate.anchorX < 0 || candidate.anchorX > width
+          || candidate.anchorY < 0 || candidate.anchorY > height) continue;
+        // 每个视口内分区中心标签始终显示，仍占据网格让普通节点标签避让。
+        occupy(candidate.anchorX, candidate.anchorY, candidate.boxW, candidate.boxH);
+        accepted.push(candidate);
+        continue;
+      }
+      if (candidate.anchorX < -80 || candidate.anchorX > width + 80 || candidate.anchorY < -30 || candidate.anchorY > height + 30) continue;
+      if (occupied(candidate.anchorX, candidate.anchorY, candidate.boxW, candidate.boxH)) continue;
+      occupy(candidate.anchorX, candidate.anchorY, candidate.boxW, candidate.boxH);
+      accepted.push(candidate);
+    }
+    return accepted;
+  }
+
+  function resetLabelPool() {
+    acceptedLabels = [];
+    labelsDirty = true;
+    labelsSig = "";
+    labelsBuiltAt = 0;
+    if (twoD) {
+      twoD.labelsSig = "";
+      twoD.labelsCamSig = "";
+      twoD.labelsBuiltAt = 0;
+    }
+    labelPool.forEach((el) => el.remove());
+    labelPool.clear();
+  }
+
+  function updateLabels2D(force) {
+    const d = twoD;
+    if (!d || !scope) return;
+    if (!state.showLabels) {
+      acceptedLabels = [];
+      for (const el of labelPool.values()) el.classList.remove("show");
+      if (labelPool.size) {
+        labelPool.forEach((el) => el.remove());
+        labelPool.clear();
+      }
+      return;
+    }
+    const now = performance.now();
+    const cam = d.cam;
+    const camSig = [
+      Math.round(cam.x / 6), Math.round(cam.y / 6), Math.round(cam.scale * 60),
+    ].join("|");
+    const sig = [
+      scopeToken, state.view, state.query, state.hoverId || "", state.hoverEdge || "",
+      state.selectedId || "", state.selectedEdge || "", state.recentDays,
+      [...state.typeFilters].sort().join(","), state.clusterMode || "off",
+      state.focusHops || "1", state.layoutMode || "force",
+      [...state.expandedClusters].sort().join(","),
+      scope.overview ? (scope.overview.collapsedNodes || 0) : "",
+      scope.__partitionSig || "",
+    ].join("|");
+    if (force || labelsDirty || now - d.labelsBuiltAt > 320 || sig !== d.labelsSig || camSig !== d.labelsCamSig) {
+      labelsDirty = false;
+      d.labelsBuiltAt = now;
+      d.labelsSig = sig;
+      d.labelsCamSig = camSig;
+      acceptedLabels = selectLabels2D(d.width, d.height);
+    }
+    const keep = new Set();
+    for (const item of acceptedLabels) {
+      const n = item.node;
+      let wx, wy;
+      if (n) {
+        wx = n.__2x || 0;
+        wy = n.__2y || 0;
+      } else if (item.clusterKey && scope.__clusters) {
+        const center = clusterCenter2D(scope.__clusters.get(item.clusterKey));
+        wx = center.x; wy = center.y;
+      } else {
+        wx = item.x || 0; wy = item.y || 0;
+      }
+      let sx, sy;
+      if (item.fixedScreen) {
+        sx = item.anchorX; sy = item.anchorY;
+      } else {
+        const p = worldToScreen2D(wx, wy);
+        sx = p.x;
+        sy = p.y - (n ? item.lift : 0);
+      }
+      const itemCls = item.className || "";
+      if (itemCls.indexOf("region") >= 0 || itemCls.indexOf("cluster") >= 0) {
+        if (sx < 0 || sx > d.width || sy < 0 || sy > d.height) continue;
+      }
+      let el = labelPool.get(item.id);
+      if (!el) {
+        el = document.createElement("div");
+        el.className = "g-label";
+        el.innerHTML = '<i></i><span class="txt"></span>';
+        labelsLayer.appendChild(el);
+        labelPool.set(item.id, el);
+      }
+      keep.add(item.id);
+      el.classList.add("show");
+      el.classList.toggle("root", item.className.indexOf("root") >= 0);
+      el.classList.toggle("major", item.className.indexOf("major") >= 0);
+      el.classList.toggle("cluster", item.className.indexOf("cluster") >= 0);
+      el.classList.toggle("region", item.className.indexOf("region") >= 0);
+      el.style.zIndex = item.priority >= 95 || item.className.indexOf("root") >= 0 ? "4" : item.className.indexOf("region") >= 0 ? "3" : item.className.indexOf("cluster") >= 0 ? "0" : "2";
+      const txt = el.querySelector(".txt");
+      if (txt.textContent !== item.label) txt.textContent = item.label;
+      const dot = el.querySelector("i");
+      dot.style.setProperty("--c", item.color);
+      el.style.transform = `translate(${sx.toFixed(1)}px, ${sy.toFixed(1)}px) translate(-50%, -50%)`;
+    }
+    for (const [id, el] of labelPool) {
+      if (!keep.has(id)) el.classList.remove("show");
+    }
+    for (const [id, el] of labelPool) {
+      const structural = id.indexOf("region:") === 0 || id.indexOf("cluster:") === 0;
+      if (!keep.has(id) && (structural || labelPool.size > 420)) {
+        el.remove();
+        labelPool.delete(id);
+      }
+    }
+  }
+
+  function update2DFrame(now) {
+    const d = twoD;
+    if (!d || !scope) return;
+    let active = false;
+    if (update2DCameraAnim(now)) active = true;
+    if (d.simActive) {
+      tick2DSimulation();
+      active = true;
+    }
+    if (d.needsRender || active) {
+      draw2D();
+      updateLabels();
+    }
+    if (active) updateRenderStatus();
+  }
+
+  function dispose3DResources() {
+    disposePartitionObjects();
+    if (axisGroup) disposeAxis();
+    for (const key of [...clusterObjects.keys()]) disposeClusterObject(key);
+    if (clusterRoot && clusterRoot.parent) clusterRoot.parent.remove(clusterRoot);
+    clusterRoot = null;
+    try { disposeMaterials(); } catch (_) { /* ignore */ }
+    for (const key of Object.keys(GEO)) {
+      try { if (GEO[key] && GEO[key].dispose) GEO[key].dispose(); } catch (_) { /* ignore */ }
+      delete GEO[key];
+    }
+    if (TEX.glow) {
+      try { TEX.glow.dispose(); } catch (_) { /* ignore */ }
+      TEX.glow = null;
+    }
+    MAT = {};
+    if (graph) {
+      try { if (graph._destructor) graph._destructor(); } catch (_) { /* ignore */ }
+      try {
+        const renderer = graph.renderer && graph.renderer();
+        if (renderer) {
+          if (renderer.forceContextLoss) renderer.forceContextLoss();
+          if (renderer.dispose) renderer.dispose();
+        }
+      } catch (_) { /* ignore */ }
+    }
+    graph = null;
+    objects.clear();
+    const host = $("graph");
+    if (host) {
+      host.innerHTML = "";
+      host.hidden = true;
+    }
+  }
+
+  function ensure3DGraph() {
+    const host = $("graph");
+    if (host) host.hidden = false;
+    if (graph) return graph;
+    if (!GEO.sphere) buildGeometry();
+    if (!TEX.glow || !MAT.rootCore) buildMaterials();
+    objects.clear();
+    createGraph();
+    syncGraphSize();
+    return graph;
   }
 
   /* ------------------------------------------------------------------ *
@@ -624,6 +2520,101 @@
     return (a && a.__vis === "hi") || (b && b.__vis === "hi");
   }
 
+  function edgeWeight(edge) {
+    if (typeof edge.weight === "number" && edge.weight > 0) return edge.weight;
+    if (edge.kind === "relation") return 2.5;
+    if (edge.kind === "mention") return 1.0;
+    if (edge.kind === "loose") return 0.9;
+    return 0.3;
+  }
+
+  // Keep only the strongest top-K edges per endpoint (both ends must accept
+  // the edge) above the configured score threshold. Leaf points therefore only
+  // keep the hub's preferred evidence while every node stays legible.
+  function rebuildPrunedEdges() {
+    if (!scope) return;
+    const pruned = new Set();
+    scope.__prunedEdgeIds = pruned;
+    if (state.edgeMode === "none") return;
+    if (state.edgeMode === "all") {
+      for (const edge of scope.edges) pruned.add(edge.id);
+      return;
+    }
+    const limit = Math.max(1, Number(state.edgeK) || DEFAULT_EDGE_K);
+    const threshold = Number(state.edgeThreshold);
+    const minScore = Number.isFinite(threshold) ? threshold : DEFAULT_EDGE_THRESHOLD;
+    const byNode = new Map();
+    const push = (nodeId, edge) => {
+      let list = byNode.get(nodeId);
+      if (!list) { list = []; byNode.set(nodeId, list); }
+      list.push(edge);
+    };
+    for (const edge of scope.edges) {
+      if (edgeWeight(edge) < minScore) continue;
+      const s = endId(edge.source), t = endId(edge.target);
+      if (!nodeById.has(s) || !nodeById.has(t)) continue;
+      push(s, edge);
+      push(t, edge);
+    }
+    const accepted = new Map();
+    for (const [nodeId, list] of byNode) {
+      list.sort((a, b) => edgeWeight(b) - edgeWeight(a) || String(a.id).localeCompare(String(b.id)));
+      accepted.set(nodeId, new Set(list.slice(0, limit).map((edge) => edge.id)));
+    }
+    for (const edge of scope.edges) {
+      if (edgeWeight(edge) < minScore) continue;
+      const s = endId(edge.source), t = endId(edge.target);
+      const left = accepted.get(s), right = accepted.get(t);
+      if (left && right && left.has(edge.id) && right.has(edge.id)) pruned.add(edge.id);
+    }
+    if (state.clusterMode !== "off" && state.expandedClusters.size) {
+      for (const edge of scope.edges) {
+        if (pruned.has(edge.id)) continue;
+        const a = nodeById.get(endId(edge.source)), b = nodeById.get(endId(edge.target));
+        if (!a || !b || a.layer < 2 || b.layer < 2) continue;
+        const ka = clusterKeyOf(a);
+        if (ka && ka === clusterKeyOf(b) && state.expandedClusters.has(ka)) pruned.add(edge.id);
+      }
+    }
+  }
+
+  function renderLinksForScope() {
+    const ids = (scope && scope.__prunedEdgeIds) || new Set();
+    const links = [];
+    for (const edge of scope ? scope.edges : []) {
+      if (!ids.has(edge.id)) continue;
+      links.push(Object.assign({}, edge, {
+        source: endId(edge.source),
+        target: endId(edge.target),
+      }));
+    }
+    return links;
+  }
+
+  function applyEdgePolicy() {
+    if (!scope) return;
+    rebuildPrunedEdges();
+    labelsDirty = true;
+    if (is2DMode() || !graph) {
+      if (twoD) twoD.needsRender = true;
+      applyVisuals();
+      updateRenderStatus();
+      return;
+    }
+    graph.graphData({ nodes: scope.nodes, links: renderLinksForScope() });
+    setupGalaxyForces();
+    if (state.view === "galaxy" || state.view === "health") {
+      graph.cooldownTicks(90);
+      graph.d3ReheatSimulation();
+    } else {
+      graph.cooldownTicks(1);
+      graph.d3ReheatSimulation();
+    }
+    labelsDirty = true;
+    applyVisuals();
+    updateRenderStatus();
+  }
+
   function linkColorFor(link) {
     const a = endNode(link.source), b = endNode(link.target);
     if (!a || !b) return mix(palette.muted, palette.bg0, 0.9);
@@ -631,21 +2622,26 @@
       return palette.accent;
     }
     const active = linkActive(link);
+    const far = state.lod && !active;
     if (link.kind === "layer") {
+      if (far) return mix(palette.accent, palette.bg0, 0.96);
       return active ? mix(palette.accent, palette.bg0, 0.4) : mix(palette.accent, palette.bg0, 0.86);
     }
     // Relation edges are the archive-to-archive network; they stand out from
     // the tree so the focus view reads as a social graph.
     if (link.kind === "relation") {
-      return active ? palette.accent : mix(palette.accent, palette.bg0, 0.35);
+      if (far) return mix(palette.accent, palette.bg0, 0.94);
+      return active ? palette.accent : mix(palette.accent, palette.bg0, 0.42);
     }
     if (state.view === "health") {
       if (a.loose || b.loose) {
+        if (far) return mix(palette.danger, palette.bg0, 0.95);
         return active ? mix(palette.danger, palette.bg0, 0.42) : mix(palette.danger, palette.bg0, 0.9);
       }
       return active ? mix(palette.warn, palette.bg0, 0.55) : mix(palette.muted, palette.bg0, 0.93);
     }
     const c = typeColor(a.type);
+    if (far) return mix(c, palette.bg0, 0.97);
     if (active) return mix(c, palette.bg0, 0.5);
     return mix(c, palette.bg0, 0.92);
   }
@@ -653,23 +2649,44 @@
   function linkWidthFor(link) {
     if (link.id && (link.id === state.hoverEdge || link.id === state.selectedEdge)) return 3.2;
     const active = linkActive(link);
-    if (link.kind === "layer") return active ? 1.15 : 0.45;
-    if (link.kind === "relation") return active ? 2.6 : 1.2;
-    return active ? 1.8 : 0.55;
+    const far = state.lod && !active;
+    if (link.kind === "layer") return active ? 1.15 : (far ? 0.3 : 0.45);
+    if (link.kind === "relation") return active ? 2.6 : (far ? 0.75 : 1.05);
+    return active ? 1.8 : (far ? 0.35 : 0.5);
   }
 
   function linkVisibleFor(link) {
     if (state.view === "timeline") return false;
+    const selected = link.id && (link.id === state.hoverEdge || link.id === state.selectedEdge);
+    if (selected) return true;
+    if (state.edgeMode === "none") return false;
+    if (scope && scope.__prunedEdgeIds && !scope.__prunedEdgeIds.has(link.id)) return false;
     const a = endNode(link.source), b = endNode(link.target);
     if (!a || !b) return true;
     if (isBlocked(a) || isBlocked(b)) return false;
     if (state.view === "focus") {
-      return (a.__hop != null && a.__hop <= 2) || (b.__hop != null && b.__hop <= 2);
+      const hopLimit = focusHopLimit();
+      return (a.__hop != null && a.__hop <= hopLimit) || (b.__hop != null && b.__hop <= hopLimit);
     }
+    if (scope && scope.__subgraphActive) {
+      const s = endId(link.source), t = endId(link.target);
+      return scope.__subgraphIds.has(s) && scope.__subgraphIds.has(t);
+    }
+    if (state.query) {
+      return a.__vis === "hi" || b.__vis === "hi";
+    }
+    if (state.hoverId || state.hoverEdge) {
+      return a.__vis === "hi" || b.__vis === "hi" || a.__vis === "normal" || b.__vis === "normal";
+    }
+    if (state.lod) return linkActive(link);
     return true;
   }
 
   function scheduleLinkRefresh() {
+    if (is2DMode()) {
+      if (twoD) twoD.needsRender = true;
+      return;
+    }
     if (linkQueued || !graph) return;
     linkQueued = true;
     requestAnimationFrame(() => {
@@ -678,7 +2695,28 @@
       graph.linkColor(linkColorFor);
       graph.linkWidth(linkWidthFor);
       graph.linkVisibility(linkVisibleFor);
+      updateRenderStatus();
     });
+  }
+
+  function updateRenderStatus() {
+    const el = $("renderStatus");
+    if (!el || !scope) return;
+    let visibleNodes = 0;
+    for (const n of scope.nodes) {
+      if (!isBlocked(n)) visibleNodes++;
+    }
+    let visibleEdges = 0;
+    for (const e of scope.edges) {
+      if (scope.__prunedEdgeIds && !scope.__prunedEdgeIds.has(e.id)) continue;
+      const a = nodeById.get(endId(e.source)), b = nodeById.get(endId(e.target));
+      if (!a || !b) continue;
+      if (isBlocked(a) || isBlocked(b)) continue;
+      visibleEdges++;
+    }
+    const totalNodes = scope.overview ? scope.overview.totalNodes : scope.nodes.length;
+    const clusterInfo = state.clusterMode !== "off" && scope.__clusters ? ` · 簇 ${scope.__clusters.size}` : "";
+    el.textContent = `节点 ${visibleNodes}/${totalNodes} · 边 ${visibleEdges}/${scope.edges.length}${clusterInfo}`;
   }
 
   /* ------------------------------------------------------------------ *
@@ -695,24 +2733,36 @@
     scope.__maxMs = max;
 
     for (const n of scope.nodes) {
-      if (n.layer === 0) { n.__timeMs = null; continue; }
+      if (n.layer === 0) { n.__timeMs = null; n.__latestMs = null; continue; }
       const byDay = parseDay(n.day);
       const byTs = n.ts ? Date.parse(n.ts) : null;
-      n.__timeMs = byDay != null ? byDay : (Number.isFinite(byTs) ? byTs : null);
+      const own = byDay != null ? byDay : (Number.isFinite(byTs) ? byTs : null);
+      n.__timeMs = own;
+      n.__latestMs = own;
     }
     for (const n of scope.nodes) {
       if (n.layer !== 2) continue;
       const pts = [...(adj.get(n.id) || [])]
         .map((id) => nodeById.get(id))
         .filter((x) => x && x.layer === 3 && x.__timeMs != null);
-      if (pts.length) n.__timeMs = Math.min(...pts.map((p) => p.__timeMs));
+      if (pts.length) {
+        const times = pts.map((p) => p.__timeMs);
+        n.__timeMs = Math.min(...times);
+        const latest = Math.max(...times);
+        n.__latestMs = n.__latestMs != null ? Math.max(n.__latestMs, latest) : latest;
+      }
     }
     for (const n of scope.nodes) {
       if (n.layer !== 1) continue;
       const kids = [...(adj.get(n.id) || [])]
         .map((id) => nodeById.get(id))
         .filter((x) => x && x.layer === 2 && x.__timeMs != null);
-      if (kids.length) n.__timeMs = Math.min(...kids.map((p) => p.__timeMs));
+      if (kids.length) {
+        const times = kids.map((p) => p.__timeMs);
+        n.__timeMs = Math.min(...times);
+        const latest = Math.max(...kids.map((p) => p.__latestMs != null ? p.__latestMs : p.__timeMs));
+        n.__latestMs = n.__latestMs != null ? Math.max(n.__latestMs, latest) : latest;
+      }
     }
   }
 
@@ -757,17 +2807,32 @@
     return entry ? (entry.label || entry.id) : (id || "选择群");
   }
 
-  async function loadScope(id, keepView, pushHistory) {
+  function scopeCacheKey(id, mode) { return id + "|" + mode; }
+
+  function trimScopeCache(keepKey) {
+    // Keep a handful of recently opened galaxies (both overview and full).
+    if (scopeCache.size <= 8) return;
+    for (const key of scopeCache.keys()) {
+      if (key !== keepKey) { scopeCache.delete(key); break; }
+    }
+  }
+
+  async function loadScope(id, keepView, pushHistory, opts = {}) {
     if (!id) return false;
     const token = ++scopeToken;
-    const cached = scopeCache.get(id);
+    const mode = opts.mode || "overview";
+    const cacheKey = scopeCacheKey(id, mode);
+    const cached = scopeCache.get(cacheKey);
     if (!cached) {
       scopeLoading = id;
       updateScopeTrigger();
     }
     let payload;
     try {
-      payload = cached || await fetchScopeGraph(id);
+      payload = cached || await fetchScopeGraph(id, {
+        overview: mode === "overview",
+        limit: opts.limit || state.overviewLimit,
+      });
     } catch (error) {
       if (token !== scopeToken) return false;
       scopeLoading = null;
@@ -784,15 +2849,12 @@
       return false;
     }
     if (!cached) {
-      scopeCache.set(id, payload);
-      // Keep a handful of recently opened galaxies; reopen is then instant.
-      if (scopeCache.size > 6) {
-        for (const key of scopeCache.keys()) {
-          if (key !== id) { scopeCache.delete(key); break; }
-        }
-      }
+      scopeCache.set(cacheKey, payload);
+      trimScopeCache(cacheKey);
     }
-    applyScope(next, keepView);
+    state.dataMode = mode;
+    state.fullLoadMs = null;
+    applyScope(next, keepView, opts.applyOpts || {});
     syncScopeURL(id, pushHistory);
     writeStore(SCOPE_KEY, id);
     updateScopeTrigger();
@@ -810,58 +2872,310 @@
     } catch (_) { /* ignore */ }
   }
 
-  function applyScope(next, keepView) {
+  function trimToMaxPoints(graph) {
+    if (!graph || !Array.isArray(graph.nodes)) return graph;
+    const cap = Math.max(50, Number(state.maxPoints) || DEFAULT_MAX_POINTS);
+    if (graph.nodes.length <= cap) return graph;
+    const hubs = graph.nodes.filter((n) => n.layer <= 1);
+    const rest = graph.nodes.filter((n) => n.layer > 1)
+      .sort((a, b) => (Number(b.importance) || 0) - (Number(a.importance) || 0)
+        || String(a.id).localeCompare(String(b.id)));
+    const keep = new Set(hubs.map((n) => n.id));
+    for (const n of rest) {
+      if (keep.size >= cap) break;
+      keep.add(n.id);
+    }
+    const nodes = graph.nodes.filter((n) => keep.has(n.id));
+    const edges = (graph.edges || []).filter((e) => keep.has(endId(e.source)) && keep.has(endId(e.target)));
+    const overview = Object.assign({}, graph.overview || {}, {
+      active: true,
+      limit: cap,
+      totalNodes: graph.nodes.length,
+      visibleNodes: nodes.length,
+      collapsedNodes: graph.nodes.length - nodes.length,
+      totalEdges: (graph.edges || []).length,
+      visibleEdges: edges.length,
+      maxPointsApplied: true,
+    });
+    return Object.assign({}, graph, { nodes, edges, overview });
+  }
+
+  function updateOverviewBar() {
+    const bar = $("overviewBar");
+    if (!bar) return;
+    if (!scope) { bar.hidden = true; return; }
+    bar.hidden = false;
+    const textEl = $("overviewText");
+    const loadBtn = $("loadFullBtn");
+    const backBtn = $("backOverviewBtn");
+    if (state.loadingFull) {
+      const seconds = ((state.fullLoadMs || 0) / 1000).toFixed(1);
+      textEl.innerHTML = `正在加载完整图谱… 已用 <b>${seconds}s</b>`;
+      loadBtn.hidden = true;
+      backBtn.hidden = true;
+      bar.classList.remove("full");
+      return;
+    }
+    const ov = scope.overview;
+    if (ov && state.dataMode === "overview") {
+      const total = ov.totalNodes != null ? ov.totalNodes : scope.nodes.length;
+      const visible = ov.visibleNodes != null ? ov.visibleNodes : scope.nodes.length;
+      const collapsed = ov.collapsedNodes != null ? ov.collapsedNodes : Math.max(0, total - visible);
+      const edges = ov.totalEdges != null ? ov.totalEdges : scope.edges.length;
+      const truncated = ov.maxPointsApplied ? "（已达 maxPoints 上限）" : "";
+      textEl.innerHTML = `当前为概览，已折叠 <b>${collapsed}</b> 个节点${truncated}（显示 ${visible} / ${total}，${edges} 条边）`;
+      loadBtn.hidden = collapsed === 0 && total === visible;
+      loadBtn.disabled = false;
+      loadBtn.textContent = "加载完整图谱";
+      backBtn.hidden = true;
+      bar.classList.remove("full");
+    } else {
+      const elapsed = state.fullLoadMs != null ? `（加载 ${(state.fullLoadMs / 1000).toFixed(1)}s）` : "";
+      textEl.innerHTML = `完整图谱 · <b>${scope.nodes.length}</b> 个节点 / <b>${scope.edges.length}</b> 条边${elapsed}`;
+      loadBtn.hidden = true;
+      backBtn.hidden = false;
+      bar.classList.add("full");
+    }
+  }
+
+  function startFullLoadTicker() {
+    state.loadingFull = true;
+    state.fullLoadMs = 0;
+    const started = performance.now();
+    updateOverviewBar();
+    clearInterval(fullLoadTimer);
+    fullLoadTimer = setInterval(() => {
+      state.fullLoadMs = performance.now() - started;
+      updateOverviewBar();
+    }, 100);
+    return started;
+  }
+
+  function stopFullLoadTicker(started) {
+    clearInterval(fullLoadTimer);
+    fullLoadTimer = 0;
+    const elapsed = performance.now() - started;
+    state.loadingFull = false;
+    state.fullLoadMs = elapsed;
+    return elapsed;
+  }
+
+  async function loadFullGraph(opts = {}) {
+    if (!scope) return false;
+    if (state.loadingFull) return false;
+    const scopeId = scope.id;
+    if (!opts.auto) {
+      const totalNodes = scope.overview ? (scope.overview.totalNodes || scope.nodes.length) : scope.nodes.length;
+      const totalEdges = scope.overview ? (scope.overview.totalEdges || scope.edges.length) : scope.edges.length;
+      const ok = await confirmDialog(
+        "加载完整图谱",
+        `完整图谱共有 ${totalNodes} 个节点、${totalEdges} 条边。\n加载与布局可能较慢，是否继续？`,
+        "加载完整图谱"
+      );
+      if (!ok) return false;
+    }
+    const cacheKey = scopeCacheKey(scopeId, "full");
+    const cached = scopeCache.get(cacheKey);
+    const started = startFullLoadTicker();
+    try {
+      const payload = cached || await fetchScopeGraph(scopeId, { overview: false });
+      if (!cached) {
+        scopeCache.set(cacheKey, payload);
+        trimScopeCache(cacheKey);
+      }
+      const elapsed = stopFullLoadTicker(started);
+      state.fullLoadMs = elapsed;
+      const next = payload.scopes && payload.scopes[0];
+      if (!next) {
+        showToast("没有可加载的图谱数据");
+        updateOverviewBar();
+        return false;
+      }
+      state.dataMode = "full";
+      applyScope(next, true, { preserve: true, fast: true });
+      updateOverviewBar();
+      showToast(cached ? "已从缓存打开完整图谱" : `完整图谱已加载（${(elapsed / 1000).toFixed(1)}s）`);
+      return true;
+    } catch (error) {
+      stopFullLoadTicker(started);
+      state.fullLoadMs = null;
+      updateOverviewBar();
+      showToast("加载完整图谱失败：" + (error && error.message ? error.message : error));
+      return false;
+    }
+  }
+
+  async function switchToOverview() {
+    if (!scope || state.loadingFull) return false;
+    const scopeId = scope.id;
+    const cacheKey = scopeCacheKey(scopeId, "overview");
+    const cached = scopeCache.get(cacheKey);
+    try {
+      const payload = cached || await fetchScopeGraph(scopeId, {
+        overview: true,
+        limit: state.overviewLimit,
+      });
+      if (!cached) {
+        scopeCache.set(cacheKey, payload);
+        trimScopeCache(cacheKey);
+      }
+      const next = payload.scopes && payload.scopes[0];
+      if (!next) return false;
+      state.dataMode = "overview";
+      state.fullLoadMs = null;
+      applyScope(next, true, { preserve: true, fast: true });
+      updateOverviewBar();
+      showToast("已切回概览");
+      return true;
+    } catch (error) {
+      showToast("切回概览失败：" + (error && error.message ? error.message : error));
+      return false;
+    }
+  }
+
+  function focusHopLimit() {
+    if (state.focusHops === "all") return 99;
+    return Math.max(1, Number(state.focusHops) || 1);
+  }
+
+  function updateFocusControls() {
+    const exitBtn = $("focusExitBtn");
+    const active = !!(scope && (state.subgraphCenter || (state.view === "focus" && state.selectedId)));
+    if (exitBtn) exitBtn.hidden = !active;
+    const hopSelect = $("hopSelect");
+    if (hopSelect) hopSelect.value = state.focusHops;
+  }
+
+  function applyScope(next, keepView, opts = {}) {
+    const preserve = !!opts.preserve;
+    const fast = !!opts.fast;
+    next = trimToMaxPoints(next);
+    const previous = preserve ? {
+      selectedId: state.selectedId,
+      selectedEdge: state.selectedEdge,
+      query: state.query,
+      typeFilters: new Set(state.typeFilters),
+      timeCursor: state.timeCursor,
+      playing: state.playing,
+      subgraphCenter: state.subgraphCenter,
+      inboxHidden: new Set(state.inboxHidden),
+    } : null;
     scope = next;
     state.scopeId = next.id;
-    state.selectedId = null;
-    state.selectedEdge = null;
+    state.overview = next.overview || null;
+    state.dataMode = next.overview ? "overview" : "full";
     state.hoverId = null;
     state.hoverEdge = null;
-    state.query = "";
-    state.matches = new Set();
-    state.typeFilters = new Set(TYPES);
-    state.timeCursor = 1;
-    state.playing = false;
-    state.inboxHidden = new Set();
-    searchInput.value = "";
-    searchHits.textContent = "";
-    drawer.classList.remove("open");
+    scope.__clusters = null;
+    scope.__hubIds = null;
+    clustersDirty = true;
+    for (const key of [...clusterObjects.keys()]) disposeClusterObject(key);
+    if (preserve) {
+      state.selectedId = previous.selectedId;
+      state.selectedEdge = previous.selectedEdge;
+      state.query = previous.query;
+      state.typeFilters = previous.typeFilters;
+      state.timeCursor = previous.timeCursor;
+      state.playing = previous.playing;
+      state.subgraphCenter = previous.subgraphCenter;
+      state.inboxHidden = previous.inboxHidden;
+    } else {
+      state.selectedId = null;
+      state.selectedEdge = null;
+      state.query = "";
+      state.matches = new Set();
+      state.typeFilters = new Set(TYPES);
+      state.timeCursor = 1;
+      state.playing = false;
+      state.inboxHidden = new Set();
+      state.subgraphCenter = null;
+      state.fullLoadMs = null;
+      state.expandedClusters = new Set();
+      searchInput.value = "";
+      searchHits.textContent = "";
+      drawer.classList.remove("open");
+    }
     closePickMenu();
     hidePickTip();
     closePicker();
 
+    scope.__layout2DKey = "";
+    scope.__partitions = null;
+    scope.__partitionSig = "";
     nodeById = new Map(scope.nodes.map((n) => [n.id, n]));
     edgeById = new Map(scope.edges.map((e) => [e.id, e]));
+    let maxEntityImp = 0, maxPointImp = 0;
     for (const n of scope.nodes) {
       n.__vis = "normal";
       n.__hop = null;
       n.__hiddenTime = false;
+      n.__lod = "mid";
+      if (n.layer === 2) maxEntityImp = Math.max(maxEntityImp, Number(n.importance) || 0);
+      else if (n.layer === 3) maxPointImp = Math.max(maxPointImp, Number(n.importance) || 0);
+    }
+    scope.__maxEntityImp = maxEntityImp || 1;
+    scope.__maxPointImp = maxPointImp || 1;
+    for (const n of scope.nodes) {
+      if (n.layer === 2) {
+        const t = clamp((Number(n.importance) || 0) / scope.__maxEntityImp, 0, 1);
+        n.__size = 2.3 + 2.4 * Math.sqrt(t);
+      } else if (n.layer === 3) {
+        const t = clamp((Number(n.importance) || 0) / scope.__maxPointImp, 0, 1);
+        n.__size = 5.0 + 3.6 * Math.sqrt(t);
+      }
     }
     buildAdjacency();
     initTime();
+    if (preserve) {
+      if (state.query) {
+        state.matches = new Set();
+        for (const n of scope.nodes) {
+          if (textOf(n).includes(state.query)) state.matches.add(n.id);
+        }
+      } else {
+        state.matches = new Set();
+      }
+      searchHits.textContent = state.query ? `${state.matches.size} 命中` : "";
+      if (state.selectedId && !nodeById.has(state.selectedId)) state.selectedId = null;
+      if (state.selectedEdge && !edgeById.has(state.selectedEdge)) state.selectedEdge = null;
+      if (state.subgraphCenter && !nodeById.has(state.subgraphCenter)) state.subgraphCenter = null;
+      if (!state.selectedId && !state.selectedEdge) drawer.classList.remove("open");
+    }
+    rebuildPrunedEdges();
 
     // ForceGraph mutates link.source/target into node objects, so always hand
     // it fresh copies and keep the scope payload string-only.
-    const allLinks = scope.edges.map((e) => Object.assign({}, e, {
-      source: endId(e.source),
-      target: endId(e.target),
-    }));
     objects.clear();
+    labelPool.forEach((el) => el.remove());
+    labelPool.clear();
+    acceptedLabels = [];
+    labelsDirty = true;
     entranceEpoch = performance.now();
-    entranceDone = false;
-    state.entranceActive = true;
+    entranceDone = is2DMode() || fast;
+    state.entranceActive = !is2DMode() && !fast;
     firstFrameMs = null;
     bootMs = performance.now() - navStart;
 
-    graph.graphData({ nodes: scope.nodes, links: allLinks });
-    setupGalaxyForces();
-    applyGalaxyTargets();
-    seedGalaxyPositions();
+    if (is2DMode()) {
+      if (graph) dispose3DResources();
+      state.lod = false;
+      const d = init2D();
+      if ($("graph2d")) $("graph2d").hidden = false;
+      if ($("graph")) $("graph").hidden = true;
+      if (d) { d.simActive = false; d.camAnim = null; d.needsRender = true; }
+    } else {
+      disposePartitionObjects();
+      const allLinks = renderLinksForScope();
+      graph.graphData({ nodes: scope.nodes, links: allLinks });
+      setupGalaxyForces();
+      applyGalaxyTargets();
+      seedGalaxyPositions();
 
-    // graphData() starts the engine on the next render pass. Calling
-    // d3ReheatSimulation() here would race that pass and tick a null layout.
-    graph.cooldownTicks(210);
-    graph.warmupTicks(0);
+      // graphData() starts the engine on the next render pass. Calling
+      // d3ReheatSimulation() here would race that pass and tick a null layout.
+      graph.cooldownTicks(fast ? 90 : 210);
+      graph.warmupTicks(0);
+    }
 
     renderScopePicker();
     updateScopeTrigger();
@@ -870,12 +3184,41 @@
     renderLegend();
     renderQueue();
     updateBreadcrumb();
+    updateOverviewBar();
+    updateFocusControls();
     if (!keepView) {
       state.view = "galaxy";
       syncViewChrome();
     }
     timelinePanel.classList.toggle("show", state.view === "timeline");
     healthPanel.classList.toggle("show", state.view === "health");
+
+    if (is2DMode()) {
+      setTimeout(() => {
+        if (!scope || !is2DMode()) return;
+        sync2DSize();
+        if (state.view === "timeline") {
+          setupTimeline();
+        } else if (state.view === "focus") {
+          scope.__layout2DKey = "";
+          setupFocus();
+        } else {
+          scope.__layout2DKey = "";
+          setup2DGalaxyLayout(true);
+          fit2DCamera(false);
+          applyVisuals();
+        }
+        if (preserve && state.selectedId) {
+          renderDetail(nodeById.get(state.selectedId));
+          drawer.classList.add("open");
+        }
+        updateBreadcrumb();
+        updateRenderStatus();
+        updateFocusGuide();
+        setTimeout(() => { bootEl.classList.add("hide"); }, 320);
+      }, 0);
+      return;
+    }
 
     // Let ForceGraph3D finish its first data/render pass (it assigns the
     // layout and camera there). Touching render props earlier can tick a null
@@ -884,13 +3227,17 @@
       applyVisuals();
       applyDecorationOrientation();
       syncGraphSize();
+      if (preserve && state.selectedId) {
+        renderDetail(nodeById.get(state.selectedId));
+        drawer.classList.add("open");
+      }
       if (state.view === "timeline") { setupTimeline(); }
       else if (state.view === "focus") { setupFocus(); }
-      else { flyGalaxy(1400); }
+      else if (!preserve) { flyGalaxy(1400); }
       // ForceGraph3D snaps the camera to its auto-fit position on the first
       // update pass; re-apply our framing after that pass lands.
       setTimeout(() => {
-        if (state.view === "galaxy" || state.view === "health") flyGalaxy(1000);
+        if (!preserve && (state.view === "galaxy" || state.view === "health")) flyGalaxy(1000);
       }, 320);
       setTimeout(() => {
         bootEl.classList.add("hide");
@@ -926,7 +3273,7 @@
   function isPlanar() { return state.mode === "2d"; }
 
   function galaxyForce(alpha) {
-    const k = 0.03 * alpha;
+    const k = (partitionActive() ? 0.12 : 0.03) * alpha;
     const planar = isPlanar();
     for (const n of scope.nodes) {
       if (n.layer === 0) { n.fx = 0; n.fy = 0; n.fz = 0; continue; }
@@ -938,6 +3285,13 @@
       n.vx += (n.__tx - n.x) * k;
       n.vy += (n.__ty - n.y) * k * (planar ? 1 : 1.15);
       n.vz += (n.__tz - n.z) * k;
+      if (partitionActive() && n.layer >= 2 && n.__prx0 != null) {
+        const m = 2;
+        if (n.x < n.__prx0 + m) { n.x = n.__prx0 + m; n.vx = Math.max(0, n.vx); }
+        else if (n.x > n.__prx1 - m) { n.x = n.__prx1 - m; n.vx = Math.min(0, n.vx); }
+        if (n.z < n.__pry0 + m) { n.z = n.__pry0 + m; n.vz = Math.max(0, n.vz); }
+        else if (n.z > n.__pry1 - m) { n.z = n.__pry1 - m; n.vz = Math.min(0, n.vz); }
+      }
     }
   }
 
@@ -946,6 +3300,10 @@
   }
 
   function applyGalaxyTargets() {
+    if (partitionActive()) {
+      const regions = ensurePartitionTargets();
+      if (regions && regions.length) return;
+    }
     const planar = isPlanar();
     const place = (n, a, r, jitter) => {
       n.__a = a;
@@ -1003,7 +3361,16 @@
   }
 
   function flyGalaxy(ms = 900) {
+    if (is2DMode()) {
+      fit2DCamera(ms > 0);
+      return;
+    }
     if (!graph) return;
+    if (partitionActive() && (state.view === "galaxy" || state.view === "health")) {
+      // 分区是规则网格，抬高视角并后退，保证全部区域都落在画面内。
+      graph.cameraPosition({ x: 0, y: 760, z: 1020 }, { x: 0, y: 0, z: 0 }, ms);
+      return;
+    }
     if (isPlanar()) {
       graph.cameraPosition({ x: 0, y: 0, z: 1040 }, { x: 0, y: 0, z: 0 }, ms);
       return;
@@ -1050,36 +3417,176 @@
     button.setAttribute("aria-pressed", planar ? "true" : "false");
     // The timeline places dates along Z, so the toggle only previews its
     // effect there; say so instead of implying the current view is flat.
-    button.title = state.view === "timeline"
-      ? "时间线沿时间轴纵深排列，始终是立体视图；此设置用于星系 / 聚焦"
-      : (planar ? "当前平面视图，点击切回立体" : "当前立体视图，点击切换平面");
+    button.title = planar
+      ? "当前 2D 平面视图（独立 Canvas 渲染器），点击切回 3D 立体视图"
+      : "当前 3D 立体视图（按需初始化 WebGL），点击切换到 2D 平面视图";
+  }
+
+  function normalizeLayoutMode(value) {
+    if (value === "community" || value === "time") return "community";
+    return "force";
+  }
+
+  function loadLayoutPreference() {
+    let mode = readStore(LAYOUT_KEY);
+    const param = new URLSearchParams(location.search).get("layout");
+    if (param === "force" || param === "community" || param === "time") mode = param;
+    state.layoutMode = normalizeLayoutMode(mode);
+    // 旧的 layout=time / 已保存的 time 偏好安全回退到社区分区。
+    if (mode === "time") writeStore(LAYOUT_KEY, state.layoutMode);
+  }
+
+  function applyLayoutSelect() {
+    const select = $("layoutSelect");
+    if (!select) return;
+    select.value = state.layoutMode;
+    select.title = "布局模式：" + (state.layoutMode === "force" ? "自由力导向"
+      : "社区分区（确定性区域）");
+  }
+
+  function setLayoutMode(mode) {
+    const next = normalizeLayoutMode(mode);
+    if (next === state.layoutMode) {
+      applyLayoutSelect();
+      return;
+    }
+    state.layoutMode = next;
+    writeStore(LAYOUT_KEY, next);
+    applyLayoutSelect();
+    closePickMenu();
+    hidePickTip();
+    resetLabelPool();
+    if (!scope) return;
+    scope.__layout2DKey = "";
+    scope.__partitions = null;
+    scope.__partitionSig = "";
+    if (!is2DMode()) disposePartitionObjects();
+    if (state.view === "focus" || state.view === "timeline") {
+      labelsDirty = true;
+      if (is2DMode()) {
+        if (twoD) twoD.needsRender = true;
+        applyVisuals();
+      } else {
+        applyVisuals();
+      }
+      showToast(next === "force" ? "布局已切换为自由力导向（返回星系视图生效）"
+        : "布局已切换为社区分区（返回星系视图生效）");
+      updateBreadcrumb();
+      return;
+    }
+    if (is2DMode()) {
+      init2D();
+      setup2DGalaxyLayout(true);
+      fit2DCamera(true);
+      applyVisuals();
+      updateRenderStatus();
+    } else {
+      ensure3DGraph();
+      applyGalaxyTargets();
+      seedGalaxyPositions();
+      graph.cooldownTicks(170);
+      graph.d3ReheatSimulation();
+      applyVisuals();
+      flyGalaxy(900);
+    }
+    renderDetail(state.selectedId ? nodeById.get(state.selectedId) : null);
+    updateBreadcrumb();
+    updateFocusControls();
+    showToast(next === "force" ? "布局：自由力导向"
+      : "布局：社区分区（确定性区域）");
   }
 
   function setMode(mode) {
-    state.mode = mode === "2d" ? "2d" : "3d";
+    const next = mode === "2d" ? "2d" : "3d";
+    if (next === state.mode) {
+      applyModeButton();
+      return;
+    }
+    state.mode = next;
     writeStore(MODE_KEY, state.mode);
     applyModeButton();
     closePickMenu();
     hidePickTip();
+    resetLabelPool();
     state.selectedEdge = null;
     state.hoverEdge = null;
-    if (!scope) return;
-    if (state.view === "timeline") {
-      // The timeline reads dates along Z; it stays three-dimensional by design.
-      showToast(isPlanar() ? "平面布局已就绪，切到星系/聚焦查看" : "立体布局已就绪，切到星系/聚焦查看");
+    if (!scope) {
+      if (next === "2d") {
+        dispose3DResources();
+        init2D();
+        if ($("graph2d")) $("graph2d").hidden = false;
+        if ($("graph")) $("graph").hidden = true;
+      } else {
+        if (twoD) twoD.root.hidden = true;
+        if ($("graph2d")) $("graph2d").hidden = true;
+        ensure3DGraph();
+      }
       return;
     }
-    applyDecorationOrientation();
-    if (state.view === "focus") {
-      setupFocus();
-    } else {
-      for (const n of scope.nodes) { n.__hop = null; n.fx = null; n.fy = null; n.fz = null; }
-      enterGalaxyLayout();
-      applyVisuals();
-      flyGalaxy(900);
+    if (next === "2d") {
+      dispose3DResources();
+      state.lod = false;
+      if ($("graph2d")) $("graph2d").hidden = false;
+      if ($("graph")) $("graph").hidden = true;
+      const d = init2D();
+      sync2DSize();
+      if (d) { d.camAnim = null; d.simActive = false; d.needsRender = true; }
+      labelsDirty = true;
+      scope.__layout2DKey = "";
+      if (state.view === "focus") {
+        setupFocus();
+      } else if (state.view === "timeline") {
+        setupTimeline();
+      } else {
+        setup2DGalaxyLayout(true);
+        fit2DCamera(false);
+        applyVisuals();
+        updateRenderStatus();
+      }
       renderDetail(state.selectedId ? nodeById.get(state.selectedId) : null);
+      if (state.selectedId) drawer.classList.add("open");
+      updateBreadcrumb();
+      updateFocusControls();
+      showToast("已切换到 2D 视图：独立 Canvas 渲染与平面力导向布局");
+      return;
     }
-    showToast(isPlanar() ? "已切换到平面视图：点选更准，深度遮挡消失" : "已切换到立体视图");
+    // 2D -> 3D: 隐藏 2D 画布但保留其位置，按需重建 WebGL 与材质，再恢复当前 scope / 选择状态。
+    if (twoD) { twoD.root.hidden = true; twoD.simActive = false; twoD.camAnim = null; }
+    if ($("graph2d")) $("graph2d").hidden = true;
+    ensure3DGraph();
+    const host = $("graph");
+    if (host) host.hidden = false;
+    objects.clear();
+    labelsDirty = true;
+    entranceEpoch = performance.now();
+    entranceDone = true;
+    state.entranceActive = false;
+    graph.graphData({ nodes: scope.nodes, links: renderLinksForScope() });
+    setupGalaxyForces();
+    applyGalaxyTargets();
+    seedGalaxyPositions();
+    graph.cooldownTicks(state.view === "galaxy" || state.view === "health" ? 150 : 1);
+    graph.warmupTicks(0);
+    syncGraphSize();
+    setTimeout(() => {
+      if (!scope || is2DMode()) return;
+      applyDecorationOrientation();
+      applyVisuals();
+      if (state.view === "focus") {
+        setupFocus();
+      } else if (state.view === "timeline") {
+        setupTimeline();
+      } else {
+        graph.d3ReheatSimulation();
+        flyGalaxy(900);
+      }
+      renderDetail(state.selectedId ? nodeById.get(state.selectedId) : null);
+      if (state.selectedId) drawer.classList.add("open");
+      updateBreadcrumb();
+      updateFocusControls();
+      updateRenderStatus();
+    }, 90);
+    showToast("已切换到 3D 视图：WebGL 已按需初始化");
   }
 
   function syncChromeHeight() {
@@ -1115,8 +3622,11 @@
     const guide = $("focusGuide");
     if (!guide) return;
     if (state.view !== "focus") { guide.classList.remove("show"); return; }
-    const height = (graph && graph.height && graph.height()) || window.innerHeight;
-    const scale = (height / 2) / (620 * Math.tan((25 * Math.PI) / 180));
+    const height = is2DMode() && twoD ? twoD.height
+      : ((graph && graph.height && graph.height()) || window.innerHeight);
+    const scale = is2DMode() && twoD
+      ? twoD.cam.scale
+      : (height / 2) / (620 * Math.tan((25 * Math.PI) / 180));
     [["fgRing1", 88], ["fgRing2", 186]].forEach(([id, radius]) => {
       const el = $(id);
       if (!el) return;
@@ -1140,19 +3650,31 @@
       state.selectedId = target.id;
     }
     const startId = target.id;
+    const hopLimit = focusHopLimit();
     const hop = new Map([[startId, 0]]);
     const queue = [startId];
     while (queue.length) {
       const id = queue.shift();
       const h = hop.get(id);
-      if (h >= 2) continue;
+      if (h >= hopLimit) continue;
       for (const nb of hopAdj.get(id) || []) {
         if (!hop.has(nb)) { hop.set(nb, h + 1); queue.push(nb); }
       }
     }
     for (const n of scope.nodes) {
-      n.__hop = hop.has(n.id) ? hop.get(n.id) : 99;
+      n.__hop = hop.has(n.id) ? hop.get(n.id) : UNREACHABLE_HOP;
       n.fx = null; n.fy = null; n.fz = null;
+    }
+    if (is2DMode()) {
+      setup2DFocusLayout(startId, hop, hopLimit);
+      applyVisuals();
+      renderDetail(nodeById.get(startId));
+      drawer.classList.add("open");
+      updateBreadcrumb();
+      renderLegend();
+      updateFocusGuide();
+      updateFocusControls();
+      return;
     }
     const groups = [0, 1, 2].map(() => []);
     const rest = [];
@@ -1174,8 +3696,12 @@
     };
     groups[0].forEach((n) => fixNode(n, 0, 0, 0));
     place(groups[1], 88, 22);
-    place(groups[2], 186, 34);
-    place(rest, 268, 46);
+    if (hopLimit >= 2) {
+      place(groups[2], 186, 34);
+      place(rest, 268, 46);
+    } else {
+      place(rest, 186, 34);
+    }
 
     graph.d3Force("galaxy", null);
     graph.cooldownTicks(1);
@@ -1190,10 +3716,23 @@
     updateBreadcrumb();
     renderLegend();
     updateFocusGuide();
+    updateFocusControls();
   }
 
   function setupTimeline() {
     if (!scope) return;
+    if (is2DMode()) {
+      setup2DTimelineLayout();
+      state.timeCursor = 1;
+      state.playing = false;
+      updatePlayIcon();
+      updateTimelineUI();
+      applyVisuals();
+      labelsDirty = true;
+      updateBreadcrumb();
+      renderLegend();
+      return;
+    }
     // A single ordered helix: angle advances with creation order, z with the
     // memory day. Radius widens over time so the newest memories sit outside.
     const points = scope.nodes
@@ -1357,6 +3896,8 @@
     state.hoverId = null;
     state.hoverEdge = null;
     state.selectedEdge = null;
+    ensureClusters();
+    syncClusterObjects(false);
     closePickMenu();
     hidePickTip();
     applyModeButton();
@@ -1366,7 +3907,21 @@
     timelinePanel.classList.toggle("show", view === "timeline");
     healthPanel.classList.toggle("show", view === "health");
     if (view === "health") renderQueue();
-    if (view === "focus") {
+    if (is2DMode()) {
+      if (view === "focus") {
+        setupFocus();
+      } else if (view === "timeline") {
+        setupTimeline();
+      } else {
+        for (const n of scope.nodes) { n.__hop = null; }
+        scope.__layout2DKey = "";
+        setup2DGalaxyLayout(true);
+        fit2DCamera(true);
+        applyVisuals();
+        updateRenderStatus();
+        renderDetail(state.selectedId ? nodeById.get(state.selectedId) : null);
+      }
+    } else if (view === "focus") {
       setupFocus();
     } else if (view === "timeline") {
       setupTimeline();
@@ -1379,6 +3934,7 @@
     }
     updateBreadcrumb();
     renderLegend();
+    updateFocusControls();
   }
 
   function syncViewChrome() {
@@ -1388,6 +3944,10 @@
   }
 
   function resetCamera() {
+    if (is2DMode()) {
+      fit2DCamera(true);
+      return;
+    }
     if (state.view === "focus") {
       graph.cameraPosition({ x: 0, y: 0, z: isPlanar() ? 700 : 620 }, { x: 0, y: 0, z: 0 }, 800);
     } else if (state.view === "timeline") {
@@ -1401,37 +3961,54 @@
    * visibility / visuals
    * ------------------------------------------------------------------ */
 
-  function isBlocked(n) {
+  function isBaseBlocked(n) {
     if (state.typeFilters.size && n.layer > 0 && !state.typeFilters.has(n.type)) return true;
+    if (state.recentDays > 0 && n.layer >= 2 && scope) {
+      const latest = n.__latestMs != null ? n.__latestMs : n.__timeMs;
+      if (latest == null || latest < scope.__maxMs - state.recentDays * DAY_MS) return true;
+    }
     if (state.view === "timeline" && n.layer > 0 && n.__timeMs != null && n.__timeMs > timelineNowMs()) return true;
     return false;
   }
 
+  function isClusterHidden(n) {
+    if (!n || state.clusterMode === "off" || state.view !== "galaxy" || n.layer < 2) return false;
+    if (state.query && state.matches.has(n.id)) return false;
+    if (isHubNode(n)) return false;
+    const key = clusterKeyOf(n);
+    if (!key) return false;
+    return !state.expandedClusters.has(key);
+  }
+
+  function isBlocked(n) {
+    return isBaseBlocked(n) || isClusterHidden(n);
+  }
+
   function applyVisuals() {
     if (!scope) return;
+    ensureClusters();
+    syncClusterObjects(false);
+    syncPartitionObjects(false);
     const hover = state.hoverId;
     const hoverEdgeId = state.hoverEdge;
     const selectedEdgeId = state.selectedEdge;
-    const focus = new Set();
+    const hoverSet = new Set();
     if (hover && nodeById.has(hover)) {
-      focus.add(hover);
-      for (const id of adj.get(hover) || []) focus.add(id);
+      hoverSet.add(hover);
+      for (const id of adj.get(hover) || []) hoverSet.add(id);
     }
     if (hoverEdgeId) {
       const edge = edgeById.get(hoverEdgeId);
       if (edge) {
-        focus.add(endId(edge.source));
-        focus.add(endId(edge.target));
+        hoverSet.add(endId(edge.source));
+        hoverSet.add(endId(edge.target));
       }
     }
     const selected = state.selectedId;
-    const selectedFocus = new Set();
+    const selectedNeighbors = new Set();
     if (selected) {
-      selectedFocus.add(selected);
-      for (const id of adj.get(selected) || []) selectedFocus.add(id);
+      for (const id of adj.get(selected) || []) selectedNeighbors.add(id);
     }
-    // A selected edge keeps its endpoints bright without dimming the rest of
-    // the galaxy, so reading the drawer does not blank the context.
     const selectedEdgeFocus = new Set();
     if (selectedEdgeId) {
       const edge = edgeById.get(selectedEdgeId);
@@ -1440,30 +4017,63 @@
         selectedEdgeFocus.add(endId(edge.target));
       }
     }
+    const focusView = state.view === "focus" && selected;
+    const hoverCenter = hover || (hoverEdgeId && edgeById.get(hoverEdgeId)
+      ? endId(edgeById.get(hoverEdgeId).source) : null);
+    const hopLimit = focusHopLimit();
+    const subgraphActive = !state.query && !hover && !hoverEdgeId && !selectedEdgeId
+      && state.view !== "timeline" && state.view !== "focus"
+      && !!state.subgraphCenter && nodeById.has(state.subgraphCenter)
+      && hopLimit < 99;
+    let subgraphIds = null;
+    if (subgraphActive) {
+      subgraphIds = new Set();
+      const hopMap = new Map([[state.subgraphCenter, 0]]);
+      const queue = [state.subgraphCenter];
+      subgraphIds.add(state.subgraphCenter);
+      while (queue.length) {
+        const id = queue.shift();
+        const h = hopMap.get(id);
+        if (h >= hopLimit) continue;
+        for (const nb of hopAdj.get(id) || []) {
+          if (!hopMap.has(nb)) {
+            hopMap.set(nb, h + 1);
+            subgraphIds.add(nb);
+            queue.push(nb);
+          }
+        }
+      }
+    }
+    scope.__subgraphActive = subgraphActive;
+    scope.__subgraphIds = subgraphIds;
 
     for (const n of scope.nodes) {
-      const obj = objects.get(n.id);
-      if (!obj) continue;
       let vis = "normal";
       if (state.query) {
         vis = state.matches.has(n.id) ? "hi" : "dim";
       } else if (hover || hoverEdgeId) {
-        vis = focus.has(n.id) ? "hi" : "dim";
-      } else if (selected && selectedFocus.has(n.id) && n.id !== selected) {
+        if (hoverEdgeId && hoverSet.has(n.id)) vis = "hi";
+        else if (n.id === hoverCenter) vis = "hi";
+        else if (hoverSet.has(n.id)) vis = "normal";
+        else vis = "dim";
+      } else if (focusView) {
+        vis = n.id === selected ? "hi" : (n.__hop != null && n.__hop <= hopLimit) ? "normal" : "ghost";
+      } else if (subgraphActive) {
+        vis = n.id === state.subgraphCenter ? "hi" : (subgraphIds.has(n.id) ? "normal" : "ghost");
+      } else if (selected && n.id === selected) {
         vis = "hi";
       } else if (selectedEdgeFocus.has(n.id)) {
         vis = "hi";
       }
-      if (!state.query && !hover && !hoverEdgeId && state.view === "focus" && selected) {
-        vis = n.id === selected ? "hi" : (n.__hop != null && n.__hop <= 2) ? "normal" : "ghost";
-      }
       n.__vis = vis;
+      if (is2DMode()) continue;
+      const obj = objects.get(n.id);
+      if (!obj) continue;
       applyNodeMaterial(n, obj, vis);
       if (entranceDone) {
         const blocked = isBlocked(n);
         obj.visible = !blocked;
-        const s = baseScale(n) * stateScale(n, vis);
-        setObjectScale(obj, n, s);
+        setObjectScale(obj, n, nodeScale(n, vis));
       }
     }
     if (!entranceDone) {
@@ -1473,8 +4083,17 @@
         if (obj && isBlocked(n) && performance.now() > obj.userData.enterAt) obj.visible = false;
       }
     }
+    labelsDirty = true;
+    if (is2DMode()) {
+      if (twoD) twoD.needsRender = true;
+      updateLabels(true);
+      updateFocusControls();
+      updateRenderStatus();
+      return;
+    }
     scheduleLinkRefresh();
-    updateLabels();
+    updateLabels(true);
+    updateFocusControls();
   }
 
   function startEntrance() {
@@ -1496,7 +4115,7 @@
       if (isBlocked(n)) { obj.visible = false; continue; }
       const p = clamp((now - startAt) / 720, 0, 1);
       const e = easeOutBack(p);
-      const s = baseScale(n) * stateScale(n, n.__vis || "normal") * e;
+      const s = nodeScale(n, n.__vis || "normal") * e;
       setObjectScale(obj, n, s);
       obj.visible = true;
       if (p < 1) pending++;
@@ -1508,7 +4127,7 @@
         const obj = objects.get(n.id);
         if (!obj) continue;
         obj.visible = !isBlocked(n);
-        setObjectScale(obj, n, baseScale(n) * stateScale(n, n.__vis || "normal"));
+        setObjectScale(obj, n, nodeScale(n, n.__vis || "normal"));
       }
       applyVisuals();
     }
@@ -1520,85 +4139,357 @@
     return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
   }
 
-  function updateLabels() {
+  function approxLabelWidth(text, fontSize) {
+    let units = 0;
+    for (const ch of String(text || "")) units += ch.charCodeAt(0) > 255 ? 1 : 0.58;
+    return Math.min(190, Math.round(units * fontSize + 22));
+  }
+
+  function selectLabels(camera, camDist, zoom) {
+    const width = graph.width() || window.innerWidth;
+    const height = graph.height() || window.innerHeight;
+    const vec = new THREE.Vector3();
+    const project = (x, y, z) => {
+      vec.set(x || 0, y || 0, z || 0).project(camera);
+      if (vec.z < -1 || vec.z > 1) return null;
+      return { x: (vec.x * 0.5 + 0.5) * width, y: (-vec.y * 0.5 + 0.5) * height };
+    };
+    let maxCount = Math.max(8, Math.round(clamp(72 * zoom, 10, 96) * (state.lod ? 0.5 : 1)));
+    if (state.clusterMode !== "off" && state.view === "galaxy") maxCount = Math.max(maxCount, 48);
+    const candidates = [];
+    const seen = new Set();
+
+    const addNode = (n, priority, force = false) => {
+      if (!n || seen.has(n.id) || isBlocked(n)) return;
+      const obj = objects.get(n.id);
+      if (obj && entranceDone && !obj.visible) return;
+      const dx = (n.x || 0) - camera.position.x;
+      const dy = (n.y || 0) - camera.position.y;
+      const dz = (n.z || 0) - camera.position.z;
+      const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      const apparent = baseScale(n) * 700 / Math.max(1, dist);
+      if (!force) {
+        const minApparent = n.layer === 0 ? 0 : n.layer === 1 ? 0.9 : n.layer === 2 ? 1.35 : 2.1;
+        if (apparent < minApparent) return;
+        if (n.layer === 3 && camDist > 1400) return;
+      }
+      const p = project(n.x, n.y, n.z);
+      if (!p) return;
+      seen.add(n.id);
+      const major = n.layer <= 1 || n.id === state.hoverId || n.id === state.selectedId;
+      const text = n.layer <= 1 ? nameOf(n) : truncate(nameOf(n), 22);
+      const fontSize = n.layer === 0 ? 13 : n.layer === 1 ? 12 : 11;
+      const lift = n.layer === 0 ? 20 : n.layer === 1 ? 15 : 10;
+      candidates.push({
+        id: n.id,
+        node: n,
+        priority,
+        force,
+        label: text,
+        className: n.layer === 0 ? "root" : (major ? "major" : ""),
+        color: state.view === "health" && n.layer === 3 && n.loose ? palette.danger : typeColor(n.type),
+        lift,
+        boxW: approxLabelWidth(text, fontSize),
+        boxH: n.layer === 0 ? 26 : 18,
+        anchorX: p.x,
+        anchorY: p.y - lift,
+        importance: Number(n.importance) || 0,
+      });
+    };
+
+    const selectedNode = state.selectedId ? nodeById.get(state.selectedId) : null;
+    if (selectedNode) addNode(selectedNode, 100, true);
+    const hoverNode = state.hoverId ? nodeById.get(state.hoverId) : null;
+    if (hoverNode) addNode(hoverNode, 110, true);
+    const activeEdge = edgeById.get(state.hoverEdge || state.selectedEdge || "");
+    if (activeEdge) {
+      edgeEnds(activeEdge).forEach((n) => addNode(n, 96, true));
+    }
+    if (hoverNode) {
+      let count = 0;
+      for (const id of adj.get(hoverNode.id) || []) {
+        if (count >= 12) break;
+        const nb = nodeById.get(id);
+        if (!nb || nb.layer === 1) continue;
+        addNode(nb, 82, true);
+        count++;
+      }
+    }
+    if (selectedNode) {
+      let count = 0;
+      for (const id of adj.get(selectedNode.id) || []) {
+        if (count >= 8) break;
+        addNode(nodeById.get(id), 68, false);
+        count++;
+      }
+    }
+
+    if (state.query) {
+      const matches = [...state.matches].map((id) => nodeById.get(id)).filter(Boolean);
+      matches.sort((a, b) => a.layer - b.layer || (Number(b.importance) || 0) - (Number(a.importance) || 0));
+      for (const n of matches.slice(0, 40)) addNode(n, 90, true);
+      for (const n of scope.nodes) if (n.layer <= 1) addNode(n, 55, true);
+    } else {
+      for (const n of scope.nodes) if (n.layer <= 1) addNode(n, n.layer === 0 ? 72 : 62, true);
+      let maxImp = 1;
+      for (const n of scope.nodes) {
+        if (n.layer >= 2) maxImp = Math.max(maxImp, Number(n.importance) || 0);
+      }
+      const ranked = [];
+      for (const n of scope.nodes) {
+        if (n.layer < 2 || isBlocked(n)) continue;
+        const obj = objects.get(n.id);
+        if (obj && entranceDone && !obj.visible) continue;
+        const norm = clamp((Number(n.importance) || 0) / maxImp, 0, 1);
+        const degree = Math.min(1, Math.log1p(Number(n.degree) || 0) / 4.5);
+        let priority = (n.layer === 2 ? 18 : 5) + norm * 22 + degree * 8;
+        if (n.id === state.hoverId || n.id === state.selectedId) priority += 100;
+        if (state.matches.has(n.id)) priority += 60;
+        ranked.push({ n, priority });
+      }
+      ranked.sort((a, b) => b.priority - a.priority || String(a.n.id).localeCompare(String(b.n.id)));
+      for (const item of ranked.slice(0, state.lod ? 120 : 240)) addNode(item.n, item.priority, false);
+    }
+
+    const regionBaseNames = new Set();
+    if (!state.query && partitionActive() && (state.view === "galaxy" || state.view === "health")) {
+      const regions = ensurePartitions() || [];
+      for (const region of regions) {
+        const p = project(region.cx, 0, region.cy);
+        if (!p) continue;
+        if (p.x < 0 || p.x > width || p.y < 0 || p.y > height) continue;
+        const rid = "region:" + region.key;
+        if (seen.has(rid)) continue;
+        seen.add(rid);
+        regionBaseNames.add(region.label);
+        const text = truncate(region.label, 14) + " · " + region.count;
+        candidates.push({
+          id: rid,
+          regionKey: region.key,
+          node: null,
+          x: region.cx, y: 0, z: region.cy,
+          priority: 52 + Math.min(8, Math.log2(Math.max(1, region.count)) * 2),
+          force: false,
+          label: text,
+          className: "region",
+          color: region.color,
+          lift: 0,
+          boxW: approxLabelWidth(text, 10),
+          boxH: LABEL_GRID_H,
+          anchorX: p.x,
+          anchorY: p.y,
+          importance: region.count,
+        });
+      }
+    }
+
+    // Community labels only for groups large enough (>=6 visible members).
+    // In cluster folding mode the cluster spheres themselves get a label with
+    // the folded member count and expansion state.
+    if (!state.query && state.view !== "timeline" && state.clusterMode !== "off" && state.view === "galaxy" && scope.__clusters) {
+      for (const cluster of scope.__clusters.values()) {
+        if (partitionActive() && regionBaseNames.has(clusterNameOf(cluster))) continue;
+        const group = clusterObjects.get(cluster.key);
+        if (!group) continue;
+        const pos = group.position;
+        const p = project(pos.x, pos.y, pos.z);
+        if (!p) continue;
+        if (p.x < 0 || p.x > width || p.y < 0 || p.y > height) continue;
+        const cid = "cluster:" + cluster.key;
+        if (seen.has(cid)) continue;
+        seen.add(cid);
+        const expanded = state.expandedClusters.has(cluster.key);
+        const name = clusterNameOf(cluster);
+        const text = truncate(name, 14) + " · " + cluster.count + (expanded ? " · 已展开" : "");
+        candidates.push({
+          id: cid,
+          clusterKey: cluster.key,
+          node: null,
+          x: pos.x, y: pos.y, z: pos.z,
+          priority: 42 + Math.min(20, Math.log2(Math.max(1, cluster.count)) * 4),
+          force: false,
+          label: text,
+          className: "cluster",
+          color: typeColor(cluster.type),
+          lift: 0,
+          boxW: approxLabelWidth(text, 10),
+          boxH: LABEL_GRID_H,
+          anchorX: p.x,
+          anchorY: p.y,
+          importance: cluster.imp,
+        });
+      }
+    } else if (!state.query && state.view !== "timeline") {
+      const groups = new Map();
+      for (const n of scope.nodes) {
+        if (n.layer < 2 || isBlocked(n)) continue;
+        const obj = objects.get(n.id);
+        if (obj && entranceDone && !obj.visible) continue;
+        const cid = n.community;
+        if (!cid) continue;
+        let group = groups.get(cid);
+        if (!group) {
+          group = { id: cid, label: n.communityLabel || cid, type: n.type, count: 0, x: 0, y: 0, z: 0, imp: 0 };
+          groups.set(cid, group);
+        }
+        group.count++;
+        group.x += n.x || 0;
+        group.y += n.y || 0;
+        group.z += n.z || 0;
+        group.imp += Number(n.importance) || 0;
+      }
+      const clusterGroups = [...groups.values()]
+        .filter((g) => g.count >= 6)
+        .sort((a, b) => b.count - a.count)
+        .slice(0, 18);
+      for (const group of clusterGroups) {
+        if (partitionActive() && regionBaseNames.has(group.label)) continue;
+        const cx = group.x / group.count, cy = group.y / group.count, cz = group.z / group.count;
+        const p = project(cx, cy, cz);
+        if (!p) continue;
+        if (p.x < 0 || p.x > width || p.y < 0 || p.y > height) continue;
+        const cid = "cluster:" + group.id;
+        if (seen.has(cid)) continue;
+        seen.add(cid);
+        const text = truncate(group.label, 16) + " · " + group.count;
+        candidates.push({
+          id: cid,
+          node: null,
+          x: cx, y: cy, z: cz,
+          priority: 16 + Math.min(16, Math.log2(group.count) * 3),
+          force: false,
+          label: text,
+          className: "cluster",
+          color: typeColor(group.type),
+          lift: 0,
+          boxW: approxLabelWidth(text, 10),
+          boxH: LABEL_GRID_H,
+          anchorX: p.x,
+          anchorY: p.y,
+          importance: group.imp,
+        });
+      }
+    }
+
+    candidates.sort((a, b) => b.priority - a.priority || b.importance - a.importance || String(a.id).localeCompare(String(b.id)));
+    const rows = new Map();
+    const occupied = (x, y, w, h) => {
+      const c0 = Math.floor((x - w / 2) / LABEL_GRID_W);
+      const c1 = Math.floor((x + w / 2) / LABEL_GRID_W);
+      const r0 = Math.floor((y - h / 2) / LABEL_GRID_H);
+      const r1 = Math.floor((y + h / 2) / LABEL_GRID_H);
+      for (let r = r0; r <= r1; r++) {
+        const set = rows.get(r);
+        if (!set) continue;
+        for (let c = c0; c <= c1; c++) if (set.has(c)) return true;
+      }
+      return false;
+    };
+    const occupy = (x, y, w, h) => {
+      const c0 = Math.floor((x - w / 2) / LABEL_GRID_W);
+      const c1 = Math.floor((x + w / 2) / LABEL_GRID_W);
+      const r0 = Math.floor((y - h / 2) / LABEL_GRID_H);
+      const r1 = Math.floor((y + h / 2) / LABEL_GRID_H);
+      for (let r = r0; r <= r1; r++) {
+        let set = rows.get(r);
+        if (!set) { set = new Set(); rows.set(r, set); }
+        for (let c = c0; c <= c1; c++) set.add(c);
+      }
+    };
+    const accepted = [];
+    for (const candidate of candidates) {
+      const isRegion = candidate.className.indexOf("region") >= 0;
+      if (accepted.length >= maxCount && !candidate.force && !isRegion) break;
+      if (isRegion) {
+        if (candidate.anchorX < 0 || candidate.anchorX > width
+          || candidate.anchorY < 0 || candidate.anchorY > height) continue;
+        // 每个视口内分区中心标签始终显示，仍占据网格让普通节点标签避让。
+        occupy(candidate.anchorX, candidate.anchorY, candidate.boxW, candidate.boxH);
+        accepted.push(candidate);
+        continue;
+      }
+      if (candidate.anchorX < -80 || candidate.anchorX > width + 80 || candidate.anchorY < -30 || candidate.anchorY > height + 30) continue;
+      if (occupied(candidate.anchorX, candidate.anchorY, candidate.boxW, candidate.boxH)) continue;
+      occupy(candidate.anchorX, candidate.anchorY, candidate.boxW, candidate.boxH);
+      accepted.push(candidate);
+    }
+    return accepted;
+  }
+
+  function updateLabels(force) {
+    if (is2DMode()) { updateLabels2D(force); return; }
     if (!graph || !scope) return;
+    if (!state.showLabels) {
+      acceptedLabels = [];
+      for (const el of labelPool.values()) el.classList.remove("show");
+      if (labelPool.size) {
+        labelPool.forEach((el) => el.remove());
+        labelPool.clear();
+      }
+      return;
+    }
     const camera = graph.camera();
     if (!camera) return;
-    const wanted = new Map();
-    const put = (n) => { if (n && !wanted.has(n.id) && !isBlocked(n)) wanted.set(n.id, n); };
-    // In the timeline the type/root nodes all sit at the past end and would
-    // stack into an unreadable pile, so only show them outside that view.
-    if (state.view !== "timeline") {
-      for (const n of scope.nodes) if (n.layer <= 1) put(n);
+    const now = performance.now();
+    const camDist = Math.hypot(camera.position.x, camera.position.y, camera.position.z) || DEFAULT_LABEL_DIST;
+    state.cameraDist = camDist;
+    const zoom = clamp(DEFAULT_LABEL_DIST / camDist, 0.25, 2.2);
+    const distBucket = Math.round(camDist / 120);
+    const sig = [
+      scopeToken, state.view, state.query, state.hoverId || "", state.hoverEdge || "",
+      state.selectedId || "", state.selectedEdge || "", state.recentDays,
+      [...state.typeFilters].sort().join(","), state.lod ? 1 : 0, distBucket,
+      state.clusterMode || "off", state.focusHops || "1", state.layoutMode || "force",
+      [...state.expandedClusters].sort().join(","),
+      scope.overview ? (scope.overview.collapsedNodes || 0) : "",
+      scope.__partitionSig || "",
+    ].join("|");
+    if (force || labelsDirty || now - labelsBuiltAt > 320 || sig !== labelsSig) {
+      labelsDirty = false;
+      labelsBuiltAt = now;
+      labelsSig = sig;
+      acceptedLabels = selectLabels(camera, camDist, zoom);
     }
-    if (state.query) {
-      // A search is explicit intent: label the hits even if the pointer is
-      // resting over some unrelated node.
-      let budget = 40;
-      for (const n of scope.nodes) {
-        if (budget <= 0) break;
-        if (state.matches.has(n.id)) { put(n); budget--; }
-      }
-    } else if (state.hoverId) {
-      // Hover is the only mode that labels a whole 1-hop neighbourhood, and
-      // even then we cap it so busy archives stay readable.
-      put(nodeById.get(state.hoverId));
-      const neighbors = [...(adj.get(state.hoverId) || [])]
-        .map((id) => nodeById.get(id))
-        .filter(Boolean)
-        .sort((a, b) => a.layer - b.layer || String(a.day).localeCompare(String(b.day)));
-      let budget = 12;
-      for (const n of neighbors) {
-        if (budget <= 0) break;
-        if (n.layer === 1) continue;
-        put(n);
-        budget--;
-      }
-    } else if (state.hoverEdge || state.selectedEdge) {
-      const edge = edgeById.get(state.hoverEdge || state.selectedEdge);
-      if (edge) edgeEnds(edge).forEach(put);
-    } else if (state.selectedId) {
-      put(nodeById.get(state.selectedId));
-    }
-    if (state.lod) for (const [id, n] of wanted) if (n.layer === 3) wanted.delete(id);
-
-    const list = [...wanted.values()].slice(0, 60);
-    const keep = new Set();
     const width = graph.width() || window.innerWidth;
     const height = graph.height() || window.innerHeight;
     const vec = updateLabels.vec || (updateLabels.vec = new THREE.Vector3());
-    for (const n of list) {
-      keep.add(n.id);
-      let el = labelPool.get(n.id);
+    const keep = new Set();
+    for (const item of acceptedLabels) {
+      const n = item.node;
+      const group = item.clusterKey ? clusterObjects.get(item.clusterKey) : null;
+      const x = n ? (n.x || 0) : group ? group.position.x : item.x;
+      const y = n ? (n.y || 0) : group ? group.position.y : item.y;
+      const z = n ? (n.z || 0) : group ? group.position.z : item.z;
+      vec.set(x, y, z).project(camera);
+      if (vec.z > 1 || vec.z < -1) continue;
+      const sx = (vec.x * 0.5 + 0.5) * width;
+      const sy = (-vec.y * 0.5 + 0.5) * height - item.lift;
+      const itemCls = item.className || "";
+      if (itemCls.indexOf("region") >= 0 || itemCls.indexOf("cluster") >= 0) {
+        if (sx < 0 || sx > width || sy < 0 || sy > height) continue;
+      } else if (sx < -60 || sx > width + 60 || sy < -30 || sy > height + 30) {
+        continue;
+      }
+      let el = labelPool.get(item.id);
       if (!el) {
         el = document.createElement("div");
         el.className = "g-label";
         el.innerHTML = '<i></i><span class="txt"></span>';
         labelsLayer.appendChild(el);
-        labelPool.set(n.id, el);
+        labelPool.set(item.id, el);
       }
+      keep.add(item.id);
       el.classList.add("show");
-      el.classList.toggle("root", n.layer === 0);
-      el.classList.toggle("major", n.layer === 1 || n.id === state.hoverId || n.id === state.selectedId);
-      if (n.id === state.hoverId || n.id === state.selectedId) el.style.zIndex = "3";
-      else el.style.zIndex = "1";
+      el.classList.toggle("root", item.className.indexOf("root") >= 0);
+      el.classList.toggle("major", item.className.indexOf("major") >= 0);
+      el.classList.toggle("cluster", item.className.indexOf("cluster") >= 0);
+      el.classList.toggle("region", item.className.indexOf("region") >= 0);
+      el.style.zIndex = item.priority >= 95 || item.className.indexOf("root") >= 0 ? "4" : item.className.indexOf("region") >= 0 ? "3" : item.className.indexOf("cluster") >= 0 ? "0" : "2";
       const txt = el.querySelector(".txt");
-      const label = n.layer <= 1 ? nameOf(n) : truncate(nameOf(n), 22);
-      if (txt.textContent !== label) txt.textContent = label;
+      if (txt.textContent !== item.label) txt.textContent = item.label;
       const dot = el.querySelector("i");
-      const color = state.view === "health" && n.layer === 3 && n.loose
-        ? palette.danger
-        : typeColor(n.type);
-      dot.style.setProperty("--c", color);
-      vec.set(n.x || 0, n.y || 0, n.z || 0).project(camera);
-      const x = (vec.x * 0.5 + 0.5) * width;
-      const y = (-vec.y * 0.5 + 0.5) * height;
-      if (vec.z > 1 || vec.z < -1) {
-        el.classList.remove("show");
-        continue;
-      }
-      const lift = n.layer === 0 ? 20 : n.layer === 1 ? 15 : 10;
-      el.style.transform = `translate(${x.toFixed(1)}px, ${(y - lift).toFixed(1)}px) translate(-50%, -50%)`;
+      dot.style.setProperty("--c", item.color);
+      el.style.transform = `translate(${sx.toFixed(1)}px, ${sy.toFixed(1)}px) translate(-50%, -50%)`;
     }
     for (const [id, el] of labelPool) {
       if (!keep.has(id)) {
@@ -1619,9 +4510,11 @@
       for (const n of scope.nodes) {
         if (n.__hop === 1) h1++;
         else if (n.__hop === 2) h2++;
-        else if (n.__hop === 99) rest++;
+        else if (n.__hop >= UNREACHABLE_HOP) rest++;
       }
+      const modeText = state.focusHops === "all" ? "全图" : state.focusHops + " 跳";
       el.innerHTML = `聚焦 <span class="hl">${esc(truncate(nameOf(selected), 28))}</span>
+        <span class="sep">·</span> ${esc(modeText)}聚焦
         <span class="sep">·</span> 1 跳 <b>${h1}</b>
         <span class="sep">·</span> 2 跳 <b>${h2}</b>
         <span class="sep">·</span> 其余 <b>${rest}</b> 淡出`;
@@ -1630,7 +4523,7 @@
     if (state.view === "timeline") {
       const day = new Date(timelineNowMs()).toISOString().slice(0, 10);
       el.innerHTML = `时间线 <span class="hl">${day}</span>
-        <span class="sep">·</span> ${counts.points} 条记忆点沿 Z 轴生长
+        <span class="sep">·</span> ${counts.points} 条记忆点沿时间轴生长
         <span class="sep">·</span> 拖动滑杆或播放`;
       return;
     }
@@ -1652,9 +4545,12 @@
     }
     if (selected) {
       const deg = (adj.get(selected.id) || new Set()).size;
+      const focusHint = state.subgraphCenter
+        ? ` <span class="sep">·</span> 聚焦 ${state.focusHops === "all" ? "全图" : state.focusHops + " 跳"}（Esc 退出）`
+        : "";
       el.innerHTML = `<b>${esc(truncate(nameOf(selected), 30))}</b>
         <span class="sep">·</span> ${LAYER_NAME[selected.layer]} ${typeLabel(selected.type)}
-        <span class="sep">·</span> 1 跳邻域 <b>${deg}</b>`;
+        <span class="sep">·</span> 1 跳邻域 <b>${deg}</b>${focusHint}`;
       return;
     }
     el.innerHTML = `拖拽旋转 <span class="sep">·</span> 滚轮缩放 <span class="sep">·</span> 悬停节点 / 线条高亮 <span class="sep">·</span> 点击打开档案`;
@@ -1716,6 +4612,33 @@
       const d = Math.hypot(p.x - cx, p.y - cy);
       if (d <= NODE_PICK_RADIUS[n.layer] + 2) nodeHits.push({ kind: "node", node: n, dist: d });
     }
+    const clusterHits = [];
+    if (clusterRoot && clusterRoot.visible && state.clusterMode !== "off" && scope.__clusters) {
+      const camera = graph.camera();
+      const fov = (camera && camera.fov) || 50;
+      const fovScale = (height * 0.5) / Math.tan((fov * Math.PI / 180) / 2);
+      for (const [key, group] of clusterObjects) {
+        const p = projectToScreen({ x: group.position.x, y: group.position.y, z: group.position.z }, width, height);
+        if (!p) continue;
+        const dx = group.position.x - (camera ? camera.position.x : 0);
+        const dy = group.position.y - (camera ? camera.position.y : 0);
+        const dz = group.position.z - (camera ? camera.position.z : 0);
+        const depth = Math.max(1, Math.hypot(dx, dy, dz));
+        const worldR = group.userData.radius * (group.userData.expanded ? 0.84 : 1);
+        const screenR = Math.min(180, worldR * fovScale / depth);
+        const d = Math.hypot(p.x - cx, p.y - cy);
+        if (d <= Math.max(22, screenR)) {
+          clusterHits.push({
+            kind: "cluster",
+            key,
+            cluster: scope.__clusters.get(key) || null,
+            group,
+            dist: d,
+          });
+        }
+      }
+      clusterHits.sort((a, b) => a.dist - b.dist);
+    }
     const edgeHits = [];
     for (const e of scope.edges) {
       if (e.kind === "layer") continue; // scaffolding, not a meaningful target
@@ -1735,7 +4658,7 @@
     // under the pointer, while a node inside the pick radius is a deliberate
     // target. Without this, a dense core lists a hundred edges before the
     // star someone aimed at. Distance still orders within each group.
-    return nodeHits.concat(edgeHits);
+    return nodeHits.concat(clusterHits, edgeHits);
   }
 
   function applyPickHover(candidates) {
@@ -1774,7 +4697,15 @@
     if (!tip || !lastPointer) return;
     if (!primary) { tip.classList.remove("show"); return; }
     let html;
-    if (primary.kind === "node") {
+    if (primary.kind === "cluster") {
+      const cluster = primary.cluster;
+      const expanded = state.expandedClusters.has(primary.key);
+      const name = cluster ? clusterNameOf(cluster) : "簇";
+      const count = cluster ? cluster.count : 0;
+      html = `<i style="--c:${cluster ? typeColor(cluster.type) : palette.muted}"></i>
+        <b>${esc(truncate(name, 30))}</b>
+        <span>${state.clusterMode === "type" ? "类型簇" : "聚类簇"} · ${count} 个节点 · ${expanded ? "点击收起" : "点击展开"}</span>`;
+    } else if (primary.kind === "node") {
       const n = primary.node;
       html = `<i style="--c:${typeColor(n.type)}"></i>
         <b>${esc(truncate(nameOf(n), 34))}</b>
@@ -1800,6 +4731,16 @@
   }
 
   function candidateInfo(c) {
+    if (c.kind === "cluster") {
+      const cluster = c.cluster || (scope && scope.__clusters ? scope.__clusters.get(c.key) : null);
+      const expanded = state.expandedClusters.has(c.key);
+      return {
+        name: cluster ? clusterNameOf(cluster) : "簇",
+        sub: `团簇 · ${cluster ? cluster.count : 0} 个节点 · ${expanded ? "点击收起" : "点击展开"}`,
+        color: cluster ? typeColor(cluster.type) : palette.muted,
+        edge: false,
+      };
+    }
     if (c.kind === "node") {
       return { name: nameOf(c.node), sub: `${LAYER_NAME[c.node.layer]} · ${typeLabel(c.node.type)}`, color: typeColor(c.node.type), edge: false };
     }
@@ -1853,12 +4794,18 @@
     if (!c) return;
     closePickMenu();
     hidePickTip();
+    if (c.kind === "cluster") {
+      toggleCluster(c.key);
+      return;
+    }
     if (c.kind === "node") {
       if (state.view === "focus") {
         state.selectedId = c.node.id;
         state.selectedEdge = null;
+        state.subgraphCenter = c.node.id;
         setupFocus();
         updateBreadcrumb();
+        updateFocusControls();
       } else {
         selectNode(c.node.id, { open: true, focusCamera: true });
       }
@@ -1932,6 +4879,19 @@
     if (!n) return;
     state.selectedId = id;
     state.selectedEdge = null;
+    if (opts.subgraph !== false && state.view !== "timeline") {
+      state.subgraphCenter = id;
+    }
+    if (state.view === "galaxy" && state.clusterMode !== "off" && n.layer >= 2 && expandClusterOfNode(n)) {
+      rebuildPrunedEdges();
+      applyEdgePolicy();
+    }
+    if (state.view === "focus") {
+      setupFocus();
+      updateBreadcrumb();
+      updateFocusControls();
+      return;
+    }
     if (opts.open !== false) {
       renderDetail(n);
       drawer.classList.add("open");
@@ -1939,6 +4899,7 @@
     applyVisuals();
     if (opts.focusCamera !== false) flyToNode(n);
     updateBreadcrumb();
+    updateFocusControls();
   }
 
   function clearSelection() {
@@ -1946,21 +4907,37 @@
     state.selectedEdge = null;
     state.hoverId = null;
     state.hoverEdge = null;
+    state.subgraphCenter = null;
     closePickMenu();
     hidePickTip();
     drawer.classList.remove("open");
+    updateFocusControls();
+    if (state.view === "focus") {
+      setView("galaxy");
+      updateBreadcrumb();
+      return;
+    }
     applyVisuals();
     updateBreadcrumb();
-    if (state.view === "focus") {
-      setupFocus();
-    } else if (state.view === "galaxy" || state.view === "health") {
+    if (state.view === "galaxy" || state.view === "health") {
       flyGalaxy(850);
     } else if (state.view === "timeline") {
-      graph.cameraPosition({ x: -1080, y: 250, z: -240 }, { x: 0, y: 0, z: 0 }, 800);
+      if (is2DMode()) fit2DCamera(true);
+      else if (graph) graph.cameraPosition({ x: -1080, y: 250, z: -240 }, { x: 0, y: 0, z: 0 }, 800);
     }
   }
 
   function flyToNode(n) {
+    if (is2DMode()) {
+      const d = init2D();
+      if (!d) return;
+      const wx = Number.isFinite(n.__2x) ? n.__2x : 0;
+      const wy = Number.isFinite(n.__2y) ? n.__2y : 0;
+      const scale = clamp(Math.max(d.cam.scale, n.layer <= 1 ? 0.85 : 1.15), 0.35, 2.4);
+      animate2DCamera(wx, wy, scale, 420);
+      return;
+    }
+    if (!graph) return;
     const dist = n.layer === 0 ? 460 : n.layer === 1 ? 320 : n.layer === 2 ? 170 : 92;
     const x = n.x || 0, y = n.y || 0, z = n.z || 0;
     if (isPlanar()) {
@@ -1999,8 +4976,122 @@
     const first = [...state.matches]
       .map((id) => nodeById.get(id))
       .filter(Boolean)
-      .sort((a, b) => a.layer - b.layer)[0];
-    if (first) selectNode(first.id, { open: true, focusCamera: true });
+      .sort((a, b) => a.layer - b.layer || (Number(b.importance) || 0) - (Number(a.importance) || 0))[0];
+    if (!first) return;
+    state.query = "";
+    state.matches.clear();
+    searchInput.value = "";
+    searchHits.textContent = "";
+    selectNode(first.id, { open: true, focusCamera: true });
+  }
+
+  /* ------------------------------------------------------------------ *
+   * node list & deep-link location
+   * ------------------------------------------------------------------ */
+
+  function openNodeList() {
+    const modal = $("nodeListModal");
+    if (!modal || !scope) return;
+    closePickMenu();
+    hidePickTip();
+    modal.hidden = false;
+    const input = $("nodeListSearch");
+    if (input) input.value = "";
+    renderNodeList();
+    if (input) setTimeout(() => input.focus(), 0);
+  }
+
+  function closeNodeList() {
+    const modal = $("nodeListModal");
+    if (modal) modal.hidden = true;
+  }
+
+  function renderNodeList() {
+    if (!scope) return;
+    const itemsEl = $("nodeListItems");
+    const metaEl = $("nodeListMeta");
+    if (!itemsEl) return;
+    const query = compact(($("nodeListSearch") || {}).value || "");
+    const sort = ($("nodeListSort") || {}).value || "importance";
+    let list = scope.nodes.slice();
+    if (query) list = list.filter((n) => textOf(n).includes(query));
+    list.sort((a, b) => {
+      if (sort === "name") return String(nameOf(a)).localeCompare(String(nameOf(b)), "zh-CN");
+      if (sort === "degree") {
+        return (Number(b.degree) || 0) - (Number(a.degree) || 0)
+          || (Number(b.importance) || 0) - (Number(a.importance) || 0);
+      }
+      return (Number(b.importance) || 0) - (Number(a.importance) || 0)
+        || (Number(b.degree) || 0) - (Number(a.degree) || 0);
+    });
+    const limit = 300;
+    const shown = list.slice(0, limit);
+    const sortLabel = sort === "degree" ? "连接度" : sort === "name" ? "名称" : "权重";
+    if (metaEl) {
+      metaEl.textContent = query
+        ? `匹配 ${list.length} 个节点，显示前 ${shown.length} 个`
+        : `共 ${list.length} 个节点，按${sortLabel}排序，显示前 ${shown.length} 个`;
+    }
+    if (!shown.length) {
+      itemsEl.innerHTML = '<div class="empty-note" style="padding:18px;text-align:center">没有匹配的节点</div>';
+      return;
+    }
+    itemsEl.innerHTML = shown.map((n) => {
+      const color = state.view === "health" && n.layer === 3 && n.loose ? palette.danger : typeColor(n.type);
+      const layerLabel = n.layer === 0 ? "ROOT" : LAYER_NAME[n.layer];
+      const community = n.communityLabel ? ` · ${esc(truncate(n.communityLabel, 16))}` : "";
+      return `<button class="nl-row" type="button" data-id="${esc(n.id)}">
+        <span class="nl-dot" style="--c:${color}"></span>
+        <span class="nl-main">
+          <span class="nl-name">${esc(truncate(nameOf(n), 48))}</span>
+          <span class="nl-sub">${layerLabel} · ${esc(typeLabel(n.type))} · 权重 ${(Number(n.importance) || 0).toFixed(1)} · 连接 ${Number(n.degree) || 0}${community}</span>
+        </span>
+        <span class="nl-go">定位</span>
+      </button>`;
+    }).join("");
+    itemsEl.querySelectorAll(".nl-row").forEach((row) => {
+      row.addEventListener("click", () => {
+        closeNodeList();
+        locateNode(row.dataset.id);
+      });
+    });
+  }
+
+  function locateNode(id) {
+    const n = nodeById.get(id);
+    if (!n) return;
+    if (state.view === "timeline") setView("galaxy");
+    selectNode(n.id, { open: true, focusCamera: true });
+  }
+
+  function resolveFocusNode(raw) {
+    if (!raw || !scope) return null;
+    const text = String(raw).trim();
+    if (!text) return null;
+    if (nodeById.has(text)) return nodeById.get(text);
+    const id = text.indexOf("|") >= 0 ? text.split("|").pop() : text;
+    return nodeById.get(`e|${scope.id}|${id}`)
+      || nodeById.get(`p|${scope.id}|${id}`)
+      || nodeById.get(`t|${scope.id}|${id}`)
+      || null;
+  }
+
+  async function handleFocusQuery(raw) {
+    if (!raw || !scope) return;
+    let target = resolveFocusNode(raw);
+    if (!target && state.dataMode === "overview") {
+      const loaded = await loadFullGraph({ auto: true });
+      if (loaded) target = resolveFocusNode(raw);
+    }
+    if (!target) {
+      showToast("图谱中没有找到要定位的记忆");
+      return;
+    }
+    setTimeout(() => {
+      if (!nodeById.has(target.id)) return;
+      locateNode(target.id);
+      showToast("已定位：" + truncate(nameOf(target), 24));
+    }, 280);
   }
 
   /* ------------------------------------------------------------------ *
@@ -2121,6 +5212,7 @@
       btn.addEventListener("click", () => {
         if (state.typeFilters.has(t.type)) state.typeFilters.delete(t.type);
         else state.typeFilters.add(t.type);
+        clustersDirty = true;
         renderTypeChips();
         applyVisuals();
       });
@@ -2170,7 +5262,7 @@
     const looseCount = items.filter((i) => i.kind === "unlinked").length;
     const reviewCount = items.filter((i) => i.kind === "review").length;
     const head = healthPanel.querySelector(".queue-head p");
-    if (head) head.textContent = `${reviewCount} 条待复核 / ${looseCount} 组未归档 / ${mergeCount} 组疑似重复，复核项只标记、不改正文。`;
+    if (head) head.textContent = `${reviewCount} 条待复核 / ${looseCount} 组未归档 / ${mergeCount} 组疑似重复，矛盾修正会直接写入正文。`;
     if (!items.length) {
       queueList.innerHTML = `<div class="queue-empty">当前没有待审核项<br>健康视图仍然可以查看档案着色。</div>`;
       return;
@@ -2224,7 +5316,7 @@
         if (!fromId || !intoId) return;
         const question = "把「" + (from ? from.name : fromId) + "」合并到「" +
           (into ? into.name : intoId) + "」？\n原档案会保留为墓碑，可回滚。";
-        if (!window.confirm(question)) return;
+        if (!(await confirmDialog("合并档案", question, "合并"))) return;
         await runAction(ev.currentTarget, () => postForm("/memory/merge", {
           scope: state.scopeId, from: fromId, into: intoId, note: item.note || "",
         }), "已合并，正在刷新…");
@@ -2339,30 +5431,30 @@
         const act = btn.dataset.act;
         if (act === "edit") {
           const before = node.content || "";
-          const next = window.prompt("编辑记忆正文", before);
+          const next = await promptDialog("编辑记忆正文", "", before, "保存");
           if (next == null || next === before) return;
           await runAction(btn, () => postForm("/memory/edit", {
             scope: state.scopeId, id: archive, content: next,
           }), "已保存，正在刷新…");
         } else if (act === "archive") {
-          if (!window.confirm("归档后这条记忆不再参与检索，可在管理页恢复。继续？")) return;
+          if (!(await confirmDialog("归档记忆", "归档后这条记忆不再参与检索，可在管理页恢复。继续？", "归档"))) return;
           await runAction(btn, () => postForm("/memory/archive", {
             scope: state.scopeId, id: archive, archived: "1",
           }), "已归档，正在刷新…");
         } else if (act === "delete") {
-          if (!window.confirm("永久删除这条记忆及其全部修订？此操作不可撤销。")) return;
+          if (!(await confirmDialog("永久删除", "永久删除这条记忆及其全部修订？此操作不可撤销。", "永久删除"))) return;
           await runAction(btn, () => postForm("/memory/delete", {
             scope: state.scopeId, id: archive,
           }), "已删除，正在刷新…");
         } else if (act === "merge") {
-          const answer = window.prompt("输入要合并到的目标档案 ID 或名称\n（当前档案会变成墓碑）");
+          const answer = await promptDialog("合并到目标档案", "输入要合并到的目标档案 ID 或名称\n（当前档案会变成墓碑）", "", "下一步");
           if (!answer) return;
           const target = findArchive(answer.trim(), archive);
           if (!target) {
             showToast("没有找到唯一的目标档案，请检查 ID 或名称。");
             return;
           }
-          if (!window.confirm(`把「${node.name}」合并到「${target.name}」？`)) return;
+          if (!(await confirmDialog("确认合并", `把「${node.name}」合并到「${target.name}」？`, "合并"))) return;
           await runAction(btn, () => postForm("/memory/merge", {
             scope: state.scopeId, from: archive, into: archiveId(target.id),
           }), "已合并，正在刷新…");
@@ -2488,7 +5580,7 @@
     const adopt = $("adoptPatch");
     if (adopt) {
       adopt.addEventListener("click", async () => {
-        if (!window.confirm("用建议正文替换当前档案？原正文会保留在修订快照里。")) return;
+        if (!(await confirmDialog("采纳建议正文", "用建议正文替换当前档案？原正文会保留在修订快照里。", "采纳"))) return;
         await runAction(adopt, async () => {
           await postForm("/memory/edit", { scope: state.scopeId, id: archive, content: n.reviewPatch });
           await postForm("/memory/review", { scope: state.scopeId, id: archive, review: "", note: "" });
@@ -2546,7 +5638,7 @@
     if (attach) {
       attach.addEventListener("click", async () => {
         const pointId = archiveId(n.id);
-        const answer = window.prompt("输入要挂靠到的档案名称或 ID（可用逗号分隔多个；输入 -档案名 取消该归属）");
+        const answer = await promptDialog("挂靠到档案", "输入要挂靠到的档案名称或 ID（可用逗号分隔多个；输入 -档案名 取消该归属）", "", "挂靠");
         if (!answer) return;
         const actions = [];
         for (const name of answer.split(/[,，]/).map((x) => x.trim()).filter(Boolean)) {
@@ -2596,6 +5688,13 @@
 
   function timelineVisibility() {
     if (!scope || state.view !== "timeline") return;
+    if (is2DMode()) {
+      labelsDirty = true;
+      if (twoD) twoD.needsRender = true;
+      updateLabels();
+      updateRenderStatus();
+      return;
+    }
     const now = timelineNowMs();
     for (const n of scope.nodes) {
       const obj = objects.get(n.id);
@@ -2645,15 +5744,25 @@
   function applyTheme(next) {
     if (next) document.documentElement.dataset.theme = next;
     palette = readPalette();
+    if (is2DMode() || !graph) {
+      labelsDirty = true;
+      if (twoD) twoD.needsRender = true;
+      drawDust();
+      updateThemeButton();
+      updateLabels();
+      return;
+    }
     disposeMaterials();
     buildMaterials();
     for (const n of scope ? scope.nodes : []) {
       const obj = objects.get(n.id);
       if (obj) applyNodeMaterial(n, obj, n.__vis || "normal");
     }
+    if (scope && state.clusterMode !== "off") syncClusterObjects(true);
     scheduleLinkRefresh();
     drawDust();
     if (state.view === "timeline") buildTimelineAxis();
+    syncPartitionObjects(true);
     updateThemeButton();
   }
 
@@ -2826,16 +5935,32 @@
   }
 
   function updateLod(now) {
-    if (now - lastLodT < 450 || !graph) return;
-    lastLodT = now;
+    if (!graph || !scope) return;
     const cam = graph.camera();
     if (!cam) return;
-    const dist = Math.hypot(cam.position.x, cam.position.y, cam.position.z);
-    const lod = dist > 1250;
-    if (lod !== state.lod) {
-      state.lod = lod;
-      applyVisuals();
+    const camDist = Math.hypot(cam.position.x, cam.position.y, cam.position.z);
+    state.cameraDist = camDist;
+    const farFlag = camDist > 1250;
+    if (farFlag !== state.lod) {
+      state.lod = farFlag;
+      labelsDirty = true;
+      scheduleLinkRefresh();
     }
+    if (now - lastLodT < 180) return;
+    lastLodT = now;
+    const cx = cam.position.x, cy = cam.position.y, cz = cam.position.z;
+    for (const n of scope.nodes) {
+      if (n.layer <= 1) { n.__lod = "near"; continue; }
+      const d = Math.hypot((n.x || 0) - cx, (n.y || 0) - cy, (n.z || 0) - cz);
+      const lod = d < 560 ? "near" : d > 1450 ? "far" : "mid";
+      if (n.__lod === lod) continue;
+      n.__lod = lod;
+      const obj = objects.get(n.id);
+      if (!obj) continue;
+      applyNodeMaterial(n, obj, n.__vis || "normal");
+      if (entranceDone && obj.visible) setObjectScale(obj, n, nodeScale(n, n.__vis || "normal"));
+    }
+    labelsDirty = true;
   }
 
   function updateFps(now) {
@@ -2851,28 +5976,61 @@
   }
 
   function loop(t) {
-    requestAnimationFrame(loop);
+    if (!alive) return;
+    loopHandle = requestAnimationFrame(loop);
     const now = t || performance.now();
     const dt = lastFrameT ? Math.min(80, now - lastFrameT) : 16;
     lastFrameT = now;
     if (scope) {
-      updateEntrance(now);
-      autoOrbit(now, dt);
-      animateSpins(now);
-      updateHealthPulse(now);
-      if (state.playing && state.view === "timeline") advanceTimeline(dt);
-      if (firstFrameMs == null && entranceEpoch && now - entranceEpoch > 50) {
-        firstFrameMs = now - navStart;
+      if (is2DMode()) {
+        if (state.playing && state.view === "timeline") advanceTimeline(dt);
+        update2DFrame(now);
+        if (firstFrameMs == null && entranceEpoch && now - entranceEpoch > 50) {
+          firstFrameMs = now - navStart;
+        }
+        dustTick(now);
+      } else {
+        updateEntrance(now);
+        autoOrbit(now, dt);
+        animateSpins(now);
+        updateHealthPulse(now);
+        updateClusterPositions(now);
+        if (state.playing && state.view === "timeline") advanceTimeline(dt);
+        if (firstFrameMs == null && entranceEpoch && now - entranceEpoch > 50) {
+          firstFrameMs = now - navStart;
+        }
+        if (labelsActive()) updateLabels();
+        updateLod(now);
+        dustTick(now);
       }
-      if (labelsActive()) updateLabels();
-      updateLod(now);
-      dustTick(now);
     }
     updateFps(now);
   }
 
   function labelsActive() {
-    return state.hoverId || state.selectedId || state.query || true;
+    return state.showLabels;
+  }
+
+  function cleanupGalaxy() {
+    alive = false;
+    if (loopHandle) cancelAnimationFrame(loopHandle);
+    if (pickFrame) cancelAnimationFrame(pickFrame);
+    if (twoD && twoD.pickFrame) cancelAnimationFrame(twoD.pickFrame);
+    twoD = null;
+    clearTimeout(toastTimer);
+    closeDialog(null);
+    labelPool.forEach((el) => el.remove());
+    labelPool.clear();
+    acceptedLabels = [];
+    if (graph) {
+      dispose3DResources();
+    } else {
+      disposeAxis();
+      for (const key of [...clusterObjects.keys()]) disposeClusterObject(key);
+      if (clusterRoot && clusterRoot.parent) clusterRoot.parent.remove(clusterRoot);
+      clusterRoot = null;
+      try { disposeMaterials(); } catch (_) { /* ignore */ }
+    }
   }
 
   /* ------------------------------------------------------------------ *
@@ -2896,9 +6054,90 @@
   }
 
   function bindChrome() {
+    bindDialog();
     document.querySelectorAll(".view-tab").forEach((btn) => {
       btn.addEventListener("click", () => setView(btn.dataset.view));
     });
+    const recentSelect = $("recentSelect");
+    if (recentSelect) {
+      recentSelect.value = String(state.recentDays);
+      recentSelect.addEventListener("change", () => {
+        state.recentDays = Number(recentSelect.value) || 0;
+        clustersDirty = true;
+        labelsDirty = true;
+        applyVisuals();
+        updateRenderStatus();
+        showToast(state.recentDays ? `只看最近 ${state.recentDays} 天` : "显示全部时间");
+      });
+    }
+    const edgeSelect = $("edgeSelect");
+    if (edgeSelect) {
+      edgeSelect.value = state.edgeMode;
+      edgeSelect.addEventListener("change", () => {
+        state.edgeMode = edgeSelect.value;
+        applyEdgePolicy();
+        showToast(state.edgeMode === "smart" ? "智能边：每个节点只保留最强几条"
+          : state.edgeMode === "all" ? "显示全部关系边" : "已隐藏关系边");
+      });
+    }
+    const layoutSelect = $("layoutSelect");
+    if (layoutSelect) {
+      layoutSelect.value = state.layoutMode;
+      layoutSelect.addEventListener("change", () => setLayoutMode(layoutSelect.value));
+    }
+    const clusterSelect = $("clusterSelect");
+    if (clusterSelect) {
+      clusterSelect.value = state.clusterMode;
+      clusterSelect.addEventListener("change", () => setClusterMode(clusterSelect.value));
+    }
+    const hopSelect = $("hopSelect");
+    if (hopSelect) {
+      hopSelect.value = state.focusHops;
+      hopSelect.addEventListener("change", () => {
+        state.focusHops = hopSelect.value;
+        labelsDirty = true;
+        if (state.view === "focus") {
+          setupFocus();
+        } else {
+          applyVisuals();
+          if (state.subgraphCenter) showToast(state.focusHops === "all" ? "聚焦：显示全图" : `聚焦：${state.focusHops} 跳邻域`);
+        }
+        updateBreadcrumb();
+      });
+    }
+    const focusExitBtn = $("focusExitBtn");
+    if (focusExitBtn) focusExitBtn.addEventListener("click", clearSelection);
+    const nodesBtn = $("nodesBtn");
+    if (nodesBtn) nodesBtn.addEventListener("click", openNodeList);
+    const nodeListClose = $("nodeListClose");
+    if (nodeListClose) nodeListClose.addEventListener("click", closeNodeList);
+    const nodeListSearch = $("nodeListSearch");
+    if (nodeListSearch) nodeListSearch.addEventListener("input", renderNodeList);
+    const nodeListSort = $("nodeListSort");
+    if (nodeListSort) nodeListSort.addEventListener("change", renderNodeList);
+    const nodeListModal = $("nodeListModal");
+    if (nodeListModal) {
+      nodeListModal.addEventListener("click", (ev) => {
+        if (ev.target === nodeListModal) closeNodeList();
+      });
+    }
+    const loadFullBtn = $("loadFullBtn");
+    if (loadFullBtn) loadFullBtn.addEventListener("click", () => loadFullGraph());
+    const backOverviewBtn = $("backOverviewBtn");
+    if (backOverviewBtn) backOverviewBtn.addEventListener("click", () => switchToOverview());
+    const labelsBtn = $("labelsBtn");
+    if (labelsBtn) {
+      labelsBtn.classList.toggle("active", state.showLabels);
+      labelsBtn.setAttribute("aria-pressed", state.showLabels ? "true" : "false");
+      labelsBtn.addEventListener("click", () => {
+        state.showLabels = !state.showLabels;
+        labelsBtn.classList.toggle("active", state.showLabels);
+        labelsBtn.setAttribute("aria-pressed", state.showLabels ? "true" : "false");
+        labelsDirty = true;
+        updateLabels(true);
+        showToast(state.showLabels ? "标签已显示" : "标签已隐藏");
+      });
+    }
     searchInput.addEventListener("input", rerunSearch);
     searchInput.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") focusFirstMatch();
@@ -2939,11 +6178,30 @@
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
         syncGraphSize();
+        if (is2DMode()) {
+          sync2DSize();
+          if (twoD) { twoD.needsRender = true; labelsDirty = true; }
+        }
         syncChromeHeight();
         if (state.view === "focus") updateFocusGuide();
       }, 120);
     });
     window.addEventListener("keydown", (ev) => {
+      const nodeListModal = $("nodeListModal");
+      if (nodeListModal && !nodeListModal.hidden) {
+        if (ev.key === "Escape") { ev.preventDefault(); closeNodeList(); }
+        return;
+      }
+      const modal = $("gModal");
+      if (modal && !modal.hidden) {
+        if (ev.key === "Escape") { ev.preventDefault(); closeDialog(null); }
+        if (ev.key === "Enter" && ev.target === $("gModalInput") && !ev.shiftKey) {
+          ev.preventDefault();
+          closeDialog($("gModalInput").value);
+        }
+        if (ev.key === "Enter" && ev.target === $("gModalOk")) { ev.preventDefault(); $("gModalOk").click(); }
+        return;
+      }
       if (ev.key === "Escape") {
         if ($("pickMenu").classList.contains("open")) { closePickMenu(); return; }
         if ($("scopePop").classList.contains("open")) { closePicker(); return; }
@@ -2954,6 +6212,8 @@
       if (ev.key === "3") setView("timeline");
       if (ev.key === "4") setView("health");
     });
+    window.addEventListener("pagehide", cleanupGalaxy);
+    window.addEventListener("beforeunload", cleanupGalaxy);
     if (window.matchMedia) {
       const mq = window.matchMedia("(prefers-color-scheme: dark)");
       if (mq.addEventListener) {
@@ -2980,6 +6240,8 @@
       cachedScopes: scopeCache.size,
       view: state.view,
       mode: state.mode,
+      layoutMode: state.layoutMode || "force",
+      webgl: !!graph,
       nodes: scope ? scope.nodes.length : 0,
       edges: scope ? scope.edges.length : 0,
       byLayer,
@@ -3004,6 +6266,12 @@
         y: +graph.camera().position.y.toFixed(1),
         z: +graph.camera().position.z.toFixed(1),
       } : null,
+      camera2d: is2DMode() && twoD ? {
+        x: +twoD.cam.x.toFixed(1),
+        y: +twoD.cam.y.toFixed(1),
+        scale: +twoD.cam.scale.toFixed(3),
+      } : null,
+      simActive: !!(twoD && twoD.simActive),
       errors: errors.slice(),
       generatedAt: DATA.generatedAt,
     };
@@ -3020,15 +6288,37 @@
     catalog = Array.isArray(cat.scopes) ? cat.scopes : [];
     DATA = { generatedAt: cat.generatedAt || "", scopes: catalog };
 
+    const bootParams = new URLSearchParams(location.search);
+    const edgeParam = bootParams.get("edge");
+    if (edgeParam === "smart" || edgeParam === "all" || edgeParam === "none") state.edgeMode = edgeParam;
+    const kParam = Number(bootParams.get("edgeK"));
+    if (Number.isFinite(kParam) && kParam > 0) state.edgeK = clamp(Math.round(kParam), 1, 24);
+    const minEdgeParam = Number(bootParams.get("minEdge"));
+    if (Number.isFinite(minEdgeParam) && minEdgeParam >= 0) state.edgeThreshold = minEdgeParam;
+    if (bootParams.get("labels") === "0") state.showLabels = false;
+    const limitParam = Number(bootParams.get("limit"));
+    if (Number.isFinite(limitParam) && limitParam > 0) state.overviewLimit = clamp(Math.round(limitParam), 24, 5000);
+    const maxPointsParam = Number(bootParams.get("maxPoints"));
+    if (Number.isFinite(maxPointsParam) && maxPointsParam > 0) state.maxPoints = clamp(Math.round(maxPointsParam), 50, 50000);
+    const hopParam = bootParams.get("hops");
+    if (hopParam === "1" || hopParam === "2" || hopParam === "all") state.focusHops = hopParam;
+
     palette = readPalette();
-    buildGeometry();
-    buildMaterials();
-    createGraph();
-    syncGraphSize();
     loadOrbitPreference();
     applyOrbitButton();
     loadModePreference();
+    loadLayoutPreference();
+    if (is2DMode()) {
+      if ($("graph2d")) $("graph2d").hidden = false;
+      if ($("graph")) $("graph").hidden = true;
+      init2D();
+      sync2DSize();
+    } else {
+      ensure3DGraph();
+    }
+    syncGraphSize();
     applyModeButton();
+    applyLayoutSelect();
     bindChrome();
     updateThemeButton();
     setupDust();
@@ -3051,11 +6341,13 @@
       bootEl.innerHTML = `<div class="boot-inner"><div class="boot-text">当前还没有记忆文件。<br><a href="./index.html">返回记忆管理</a></div></div>`;
       return;
     }
+    const focusRaw = new URLSearchParams(location.search).get("focus");
     const ok = await loadScope(initial.id, false, false);
     if (!ok) {
       bootEl.innerHTML = `<div class="boot-inner"><div class="boot-text">无法加载这个群的记忆：${esc(labelOf(initial.id))}<br><a href="./index.html">返回记忆管理</a></div></div>`;
       return;
     }
+    if (focusRaw) await handleFocusQuery(focusRaw);
     requestAnimationFrame(loop);
     setTimeout(() => bootEl.classList.add("hide"), 1500);
     setTimeout(syncChromeHeight, 60);
@@ -3063,12 +6355,25 @@
       state,
       DATA,
       get graph() { return graph; },
+      get twoD() { return twoD; },
+      get webglActive() { return !!graph; },
       get scope() { return scope; },
       get catalog() { return catalog; },
       get cache() { return scopeCache; },
       setView,
       setMode,
-      loadScope: (id) => loadScope(id, true, true),
+      setLayoutMode,
+      loadScope: (id, opts) => loadScope(id, true, true, opts || {}),
+      loadFullGraph,
+      switchToOverview,
+      openNodeList,
+      locateNode,
+      setFocusHops: (value) => {
+        state.focusHops = value === "2" || value === "all" ? value : "1";
+        updateFocusControls();
+        if (state.view === "focus") setupFocus(); else applyVisuals();
+        updateBreadcrumb();
+      },
       chooseScope,
       selectNode,
       openEdgeDetail,
@@ -3077,7 +6382,9 @@
       openDrawer: () => { if (state.selectedId) { renderDetail(nodeById.get(state.selectedId)); drawer.classList.add("open"); } },
       setHover: (id) => { state.hoverId = id; state.hoverEdge = null; applyVisuals(); },
       setQuery: (q) => { searchInput.value = q; rerunSearch(); },
-      pick: (x, y) => collectCandidates(x, y),
+      pick: (x, y) => (is2DMode() ? collectCandidates2D(x, y) : collectCandidates(x, y)),
+      fit2DCamera,
+      zoom2DAt,
       openPicker: () => togglePicker(true),
       stats: statsSnapshot,
       resetCamera,
