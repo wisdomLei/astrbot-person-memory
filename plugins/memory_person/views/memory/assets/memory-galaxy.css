@@ -145,6 +145,8 @@ button { cursor: pointer; }
   display: flex; flex-direction: column; gap: 9px; pointer-events: none;
 }
 #chrome > * { pointer-events: auto; }
+#chrome.tools-collapsed .subbar,
+#chrome.tools-collapsed .overview-bar { display: none; }
 .glass {
   background: var(--surface);
   backdrop-filter: blur(var(--glass-blur)) saturate(1.35);
@@ -262,7 +264,18 @@ button { cursor: pointer; }
 }
 .icon-btn:hover { color: var(--text); border-color: var(--line-strong); transform: translateY(-1px); }
 .icon-btn.active { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.icon-btn[hidden] { display: none; }
 .icon-btn svg { width: 17px; height: 17px; stroke: currentColor; fill: none; stroke-width: 1.7; }
+.tools-toggle { position: relative; }
+.tools-toggle svg { transition: transform .2s ease; }
+#chrome:not(.tools-collapsed) .tools-toggle svg { transform: rotate(180deg); }
+.tools-badge {
+  position: absolute; top: -6px; right: -6px; min-width: 16px; padding: 1px 4px;
+  border-radius: 999px; background: var(--accent); color: #fff;
+  font-size: 9px; line-height: 1.3; font-weight: 700; letter-spacing: .02em;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, .18); pointer-events: none; white-space: nowrap;
+}
+.tools-badge[hidden] { display: none; }
 
 .subbar {
   display: flex; align-items: center; gap: 12px; padding: 8px 14px;
@@ -439,6 +452,11 @@ button { cursor: pointer; }
 .tags { display: flex; flex-wrap: wrap; gap: 5px; }
 .tag { font-size: 10.5px; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
 .tag.neutral { background: var(--surface-2); color: var(--muted); border: 1px solid var(--line); }
+.participant-chip { font: inherit; font-size: 10.5px; line-height: 1.4; text-align: left; }
+button.participant-chip { cursor: pointer; transition: all .16s ease; }
+button.participant-chip:hover { color: var(--text); border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.participant-chip.pending { border-style: dashed; }
+.participant-chip.disabled { opacity: .55; cursor: not-allowed; border-style: dashed; }
 
 .point-list { display: flex; flex-direction: column; gap: 5px; max-height: 330px; overflow-y: auto; padding-right: 2px; }
 .point-row {
@@ -705,11 +723,11 @@ input[type="range"].tl-range::-webkit-slider-thumb {
 @media (max-width: 700px) {
   .topbar { flex-wrap: wrap; }
   .brand { order: 1; }
-  .top-actions { order: 2; margin-left: auto; }
+  .top-actions { order: 2; margin-left: auto; width: 100%; flex-wrap: wrap; justify-content: flex-end; }
   .scope-picker { order: 3; flex: 1 1 100%; }
   .scope-trigger { max-width: none; width: 100%; }
   .views { order: 4; }
-  .search { order: 5; flex: 1 1 150px; width: auto; }
+  .search { order: 5; flex: 1 1 100%; width: auto; }
   /* The picker row starts inset from the viewport edge, so subtracting only
      the gutter overflows on the right. Leave the same margin on both sides. */
   .scope-pop { left: 0; width: calc(100vw - 48px); }

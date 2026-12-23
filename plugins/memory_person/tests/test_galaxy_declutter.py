@@ -349,7 +349,7 @@ def test_p2_true_2d_view_canvas_and_lazy_3d() -> None:
     assert "_destructor" in js
     assert "ensure3DGraph" in js and "dispose3DResources" in js
     assert "glowSprite2D" in js and "nodeGlowProfile2D" in js
-    assert "nodeScreenRadius2D" in js and "Math.max(6, r + 3)" in js
+    assert "nodeScreenRadius2D" in js and "pickRadius2D" in js and "snapRadius2D" in js
     assert "r * 1.9" not in js
     assert "const TWO_D_MIN_SCALE" in js and "const TWO_D_MAX_SCALE" in js
     # 2D 模式下不创建 ForceGraph3D/WebGL renderer，至少 ensure3DGraph 只在 else 分支初始化。
@@ -811,3 +811,91 @@ def test_preview_snapshot_http_endpoints(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_focus_2d_guide_tracks_canvas_camera() -> None:
+    view_root = Path(__file__).resolve().parents[1] / "views" / "memory"
+    js = (view_root / "assets" / "memory-galaxy.js").read_text(encoding="utf-8")
+
+    def fn_body(name: str) -> str:
+        start = js.index("function " + name + "(")
+        end = js.index("\n  function ", start + 1)
+        return js[start:end]
+
+    # 2D 聚焦布局与参考圆环共用同一组世界半径，避免圆环和节点错开。
+    assert "const FOCUS_RING_RADII_2D = { 1: 92, 2: 196 };" in js
+    layout = fn_body("setup2DFocusLayout")
+    assert "FOCUS_RING_RADII_2D[1]" in layout and "FOCUS_RING_RADII_2D[2]" in layout
+    assert "place(groups[1], 92," not in layout and "place(groups[2], 196," not in layout
+
+    # 2D 聚焦参考圆环必须通过 Canvas 相机投影定位，而不是固定在 CSS 的 50%/50%。
+    guide = fn_body("updateFocusGuide")
+    assert "worldToScreen2D(0, 0)" in guide
+    assert "el.style.left" in guide and "el.style.top" in guide
+    assert "el.style.left = \"\"" in guide and "el.style.top = \"\"" in guide
+    assert 'guide.querySelector(".fg-center")' in guide
+    assert "twoD.cam.scale" in guide
+    # 3D 仍保留原有 88/186 世界半径与屏幕中心定位，不改 3D 行为。
+    assert '[["fgRing1", 88], ["fgRing2", 186]]' in guide
+
+    # 平移、缩放和相机动画都会触发重绘，聚焦视图在重绘时同步参考圆环。
+    frame = fn_body("update2DFrame")
+    assert 'if (state.view === "focus") updateFocusGuide();' in frame
+    assert frame.index("draw2D();") < frame.index("updateFocusGuide();")
+
+
+def test_galaxy_ux_participants_tools_and_timeline_band() -> None:
+    view_root = Path(__file__).resolve().parents[1] / "views" / "memory"
+    html = (view_root / "galaxy.html").read_text(encoding="utf-8")
+    js = (view_root / "assets" / "memory-galaxy.js").read_text(encoding="utf-8")
+    css = (view_root / "assets" / "memory-galaxy.css").read_text(encoding="utf-8")
+
+    # B：顶部筛选/工具条默认折叠，保留 topbar 与聚焦退出入口。
+    assert 'id="chrome" class="tools-collapsed"' in html
+    assert 'id="toolsToggleBtn"' in html and 'aria-expanded="false"' in html
+    assert 'id="focusExitTopBtn"' in html
+    assert "#chrome.tools-collapsed .subbar" in css
+    assert "TOOLS_KEY" in js and "readStore(TOOLS_KEY)" in js and "writeStore(TOOLS_KEY" in js
+    for name in ("loadToolsPreference", "updateToolsToggle", "setToolsCollapsed", "syncChromeHeight"):
+        assert name in js, name
+    assert "updateFocusControls();" in js and "focusExitTopBtn" in js
+
+    # A：L3 参与者 chip 解析 wxid/末尾括号、匹配 L2 档案并定位；无档案降级为不可点。
+    for name in (
+        "normalizeParticipantText", "isStrongParticipantId", "parseParticipant",
+        "findParticipantArchive", "overviewMayHideParticipants", "renderParticipantChips",
+        "ensureParticipantNodeVisible", "openParticipant",
+    ):
+        assert name in js, name
+    assert "loadFullGraph({ auto: true })" in js
+    assert "data-participant" in js and "participant-chip" in css
+    assert "未找到对应的人物档案" in js
+    assert "disabled" in css and ".participant-chip.disabled" in css
+
+    # C：2D 拾取自适应半径、最近节点吸附、标签矩形命中、拖动阈值与时间线保留相机。
+    for name in ("pickRadius2D", "snapRadius2D", "collectCandidates2D", "nodeScreenRadius2D"):
+        assert name in js, name
+    assert "viaLabel" in js and "snapped: true" in js
+    assert "second.dist > nearest.dist * 1.35" in js
+    assert "? 9 : 5" in js  # 触摸/鼠标拖动阈值
+    assert "down.localX" in js and "down.localY" in js
+    clear_start = js.index("function clearSelection()")
+    clear_body = js[clear_start:js.index("\n  function ", clear_start + 1)]
+    assert "fit2DCamera(true)" not in clear_body
+    assert "Keep the user's pan/zoom" in clear_body
+
+    # 时间线：连续时间带、自适应日宽、局部时间槽抖动、稠密碰撞松弛、L2 质心与连续日期轴。
+    layout_start = js.index("function setup2DTimelineLayout()")
+    layout_body = js[layout_start:js.index("\n  function ", layout_start + 1)]
+    for needle in (
+        "dayBuckets", "DAY_BASE", "DAY_K", "DAY_MAX", "BAND_ASPECT", "widthFactor", "Math.sqrt(count)",
+        "hash(n.id + \"|2tx\")", "hash(n.id + \"|2ty\")", "GOLDEN",
+        "bandTop", "bandBottom", "const collide", "CELL", "minDist",
+        "scope.__timelineAxis", "animate2DCamera",
+    ):
+        assert needle in layout_body, needle
+    # 不再使用按天/时间段矩形块或块间空白。
+    for stale in ("MAX_BLOCKS", "daysPerBlock", "startMs", "endMs", "pointBlock", "__timelineBlocks"):
+        assert stale not in js, stale
+    assert "scope.__timelineAxis = null" in js
+    assert "axis.days" in js and "dayPx" in js and "minGap" in js

@@ -5,7 +5,7 @@
 - **[`message_archive`](plugins/message_archive/README.md)**（0.2.1）：全量消息、媒体文件与合并转发索引归档。
   监听所有入站消息（含非唤醒群消息、撤回等事件）与机器人出站回复，按会话/天落盘为 JSONL，
   媒体按 sha256 去重归档。只落盘，不调用 LLM。
-- **[`memory_person`](plugins/memory_person/README.md)**（0.6.0）：长期记忆。读取 `message_archive`
+- **[`memory_person`](plugins/memory_person/README.md)**（0.7.0）：长期记忆。读取 `message_archive`
   的归档目录，每天离线抽取事实、合并实体档案、去重、关系边与证据复核（`corrected` 自动采纳
   修正正文并保留 revision 可回滚）；提供按会话隔离的 `memory_search` / `memory_open` 工具、
   Dashboard 管理页与记忆星系（支持概览/聚焦/聚类折叠/节点列表与 2D/社区分区视图）。
@@ -46,7 +46,9 @@
 - Dashboard 管理页：scope 开关、搜索、正文编辑、归档/恢复、永久删除、修订回滚、合并、复核。
 - 记忆星系：three.js + 3d-force-graph 本地 vendor（另含独立 Canvas 2D 视图），支持
   星系/聚焦/时间线/健康视图、默认概览与完整图谱切换、1/2 跳聚焦、聚类折叠、节点列表与
-  社区分区布局；scope 标签优先使用 `message_archive` 的 `scope_names.json` 群名。
+  社区分区布局；顶部筛选/工具条默认折叠并记忆状态，参与者 chip 可定位对应人物档案，
+  2D 时间线采用连续时间带与自适应日期轴；scope 标签优先使用 `message_archive` 的
+  `scope_names.json` 群名。
 - 旧版 markdown 记忆库导入器（含批量会话映射工具）。
 - 管理命令：`/memory_digest [YYYY-MM-DD] [--force]`、`/memory_undo`。
 
@@ -98,7 +100,8 @@
 
 | `memory_person` | `message_archive` | 说明 |
 | --- | --- | --- |
-| 0.6.0 | 0.2.1 | 当前配套版本：读取 `messages/`、媒体 `archive_path`、`scope_names.json`、兼容 `forward_records` 目录约定 |
+| 0.7.0 | 0.2.1 | 当前配套版本：读取 `messages/`、媒体 `archive_path`、`scope_names.json`、兼容 `forward_records` 目录约定；含星系交互优化与 2D 连续时间带 |
+| 0.6.0 | 0.2.1 | 同上（不含星系交互优化与 2D 连续时间带） |
 | 0.5.3 | 0.2.1 | 同上（不含星系降噪与复核自动采纳修正） |
 | 0.5.0–0.5.2 | 0.2.0 | 消息采集已迁到 `message_archive`；无 `group_name` / `scope_names.json` 时回退短 id |
 | ≤0.4.x | — | 旧版 `memory_person` 自带消息采集；升级后由 `message_archive` 迁移旧消息副本 |
@@ -177,7 +180,7 @@ Python 3.11 / 3.12 上运行两套 pytest 与泄露扫描，不依赖任何私�
 ## 已知限制
 
 - **耦合**：两个插件通过文件目录/字段契约协作，版本不匹配或手动改动归档格式可能导致读取失败；
-  当前配套版本为 `memory_person 0.6.0` ↔ `message_archive 0.2.1`。
+  当前配套版本为 `memory_person 0.7.0` ↔ `message_archive 0.2.1`。
 - **平台版本**：仅支持 AstrBot `>=4.30,<5`，并依赖其插件页 Web API、事件钩子与 LLM 工具接口。
 - **星系的前端依赖**：记忆星系依赖仓库内 vendor 的 three.js / 3d-force-graph（约 1.4 MB），
   不联网加载 CDN；全量大图（数千节点）建议使用默认概览，避免一次拉取完整图谱。

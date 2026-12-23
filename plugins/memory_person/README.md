@@ -22,8 +22,9 @@ AstrBot「记忆」插件：读取 [`message_archive`](../message_archive/README
   永久删除、修订回滚、合并、复核与挂靠。
 - **记忆星系**：`views/memory/galaxy.html` 以 three.js + 3d-force-graph 展示会话内的实体、
   记忆点与关系边，支持星系/聚焦/时间线/健康四个视图；默认概览（可加载完整图谱）、
-  1/2 跳聚焦子图、聚类折叠、节点列表、独立 Canvas 2D 视图与社区分区布局。前端库已放在
-  `assets/vendor/`，不依赖公网 CDN。
+  1/2 跳聚焦子图、聚类折叠、节点列表、独立 Canvas 2D 视图与社区分区布局；顶部筛选/工具条
+  默认折叠并记忆状态，L3 详情中的参与者 chip 可直接定位并打开对应人物档案，2D 时间线采用
+  连续时间带与自适应日期轴。前端库已放在 `assets/vendor/`，不依赖公网 CDN。
 - **旧数据导入**：支持导入旧版 markdown 记忆快照（`memory/importer.py` 与 `tools/` 下的导入工具）。
 
 ## 目录
@@ -120,7 +121,7 @@ plugins/memory_person/
 - 附件：读取 `attachments[i].archive_path`（归档内绝对路径）；旧记录缺该字段或为空串时回退
   组件原 `path` 仅作兼容，不保证原路径仍存在。`forward_records` 由 `message_archive` 代管，
   本插件不消费其内容，但保持目录约定兼容。
-- 兼容版本：`memory_person 0.6.0` ↔ `message_archive 0.2.1`（以及更早的 0.2.0 / 0.1.0
+- 兼容版本：`memory_person 0.7.0` ↔ `message_archive 0.2.1`（以及更早的 0.2.0 / 0.1.0
   归档记录：缺 `attachments` / `archive_*` / `group_name` 字段时正常降级）。
 
 消息记录每行一条 JSON，字段：`at`（带时区 ISO 时间）、`ts`、`day`、`scope`、`sender_id`、
@@ -142,6 +143,11 @@ plugins/memory_person/
 - 0.6.0：记忆星系降噪与浏览改造（设计说明见 `GALAXY_DECLUTTER.md`）：L1/L2/L3 分层入口、
   默认概览与完整图谱切换、1/2 跳聚焦子图、聚类折叠、节点列表、独立 Canvas 2D 视图、
   社区分区布局、社区命名阈值 5 次、移除时段分区；详情抽屉高度贴合内容。
+- 0.6.1：2D 聚焦视图的 1 跳/2 跳参考圆环跟随相机平移与缩放。
+- 0.7.0：星系页交互优化：L3 参与者 chip 可定位并打开对应人物档案；顶部筛选/工具条默认折叠
+  并记忆状态；2D 时间线改为连续时间带与自适应日期轴（日宽随点数自适应、局部时间槽抖动、
+  均匀散布与轻量碰撞避让）；2D 拾取支持自适应半径、最近节点吸附与标签矩形命中，时间线点击
+  空白不再重置相机。
 
 ## 配置项
 

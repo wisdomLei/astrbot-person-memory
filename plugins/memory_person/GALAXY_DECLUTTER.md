@@ -154,3 +154,69 @@
 - 2D 模式下页面仍会由 `galaxy.html` 的静态 `<script>` 标签加载 vendored three / 3d-force-graph
   脚本文件，但不会创建 WebGL renderer、场景或 Canvas 上下文；如需进一步减少首屏脚本体积，可在
   后续改为按需动态加载脚本。
+
+---
+
+## 0.7.0 星系页交互优化与 2D 连续时间带
+
+改动范围仅 `plugins/memory_person/views/memory/` 前端资源、对应静态测试与文档；未改后端。
+
+### 1. L3「参与者」chip 定位人物档案
+
+- 解析参与者末尾括号中的强标识（`wxid_` 前缀或 `@chatroom` / `@openim` / `@app` 后缀），
+  兼容全角/半角括号与昵称内已有括号。
+- 匹配顺序：L2 `keys`（及 `aliases` 中的强 key）→ `person` 档案的 `name` 精确匹配 →
+  `aliases` 精确匹配；昵称比较做 NFKC / 空白归一化。
+- 匹配到的 chip 渲染为可点按钮，点击定位并打开该 L2 抽屉；概览未包含目标且仍可能有折叠节点时
+  先 `loadFullGraph({ auto: true })`，再等待重绘后重新匹配；聚类折叠由 `selectNode` 内的
+  `expandClusterOfNode` 展开；类型筛选、近期过滤、时间线时间过滤隐藏目标时临时放开并提示；
+  聚焦视图下同样打开抽屉。
+- 找不到档案时渲染置灰不可点条目（概览且可能被折叠时为虚线 `pending` 按钮，点击加载完整图谱
+  后再判定），带 `title` 说明；未使用 `window.alert/confirm/prompt`。
+
+### 2. 顶部筛选/工具条默认折叠
+
+- `.top-actions` 新增 `#toolsToggleBtn` 折叠按钮（`aria-expanded` + `aria-controls` + title），
+  默认收起 `.subbar` 与 `#overviewBar`，保留 topbar 的视图 tab、搜索、2D/3D、刷新、主题等。
+- 折叠状态存入 `localStorage`（`TOOLS_KEY`，沿用 `readStore/writeStore` 的 `wxbot-galaxy-*`
+  惯例）；收起时按钮显示概览/完整图谱徽标（`#toolsBadge`），加载中显示 `…`。
+- topbar 新增 `#focusExitTopBtn`：折叠且处于聚焦/子图状态时显示，保证收起后仍能退出聚焦。
+- 切换折叠状态调用 `syncChromeHeight()`，抽屉/队列的 `--chrome-top` 同步上移；窄屏下
+  top-actions 自动换行、搜索独占一行，避免横向溢出。
+
+### 3. 2D 拾取与连续时间带
+
+- **2D 拾取**：
+  - `pickRadius2D` 自适应命中半径（L3 最小 11px / 时间线 15px，L2 12/16px，hover +2px，
+    触摸/笔 +5px）；`snapRadius2D` 最近节点吸附（非时间线 27px、时间线 34px）。
+  - 直接命中外做最近节点吸附；`handle2DClick` 在最近节点明显更近
+    （`second.dist > nearest.dist * 1.35`、`nearest <= 3px` 或仅一个候选）时直接选中，
+    否则弹出候选菜单且最近项置顶。
+  - 可见标签矩形参与 canvas 命中（保持 `#labels { pointer-events: none }`），命中结果标记
+    `viaLabel`，hover 同样生效。
+  - 点击判定优先使用 pointerdown 的本地坐标，失败时回退 pointerup；拖动阈值鼠标 5px、
+    触摸/笔 9px。
+  - 时间线 2D 的 `clearSelection` 不再重置相机，点空白只清选中/关闭抽屉与提示、保留相机；
+    3D 时间线相机行为不变。
+  - 时间线标签降密度（预算上限 24，L3 最小表观字号 3.0 且缩放 `< 0.5` 时不标普通 L3）；
+    `nodeScreenRadius2D` 为时间线 L3 提供最小 2.2px 屏幕半径，绘制与拾取使用同一半径。
+- **2D 聚焦参考圆环（0.6.1 合入）**：`updateFocusGuide` 在 2D 下通过 `worldToScreen2D(0, 0)`
+  定位参考圆环和圆心并随 `cam.scale` 更新尺寸，`update2DFrame` 重绘时同步，覆盖拖动、缩放与
+  相机动画；2D 聚焦布局与参考圆环共用 `FOCUS_RING_RADII_2D(92/196)`。
+- **时间线连续时间带布局**：
+  - `setup2DTimelineLayout` 按天分桶后把各天连续铺在同一条 x 时间带上（无矩形背景、无块间
+    空白）；每天宽度按 `DAY_BASE + sqrt(count) * DAY_K` 自适应并设上限，再按 `BAND_ASPECT`
+    （7:1）做整体 `widthFactor` 归一化：稠密日期获得更多空间、稀疏日期保持窄带，日期很多时
+    一起收窄，避免大块孤岛、大片空白或细长条带。
+  - 同一天的点按时间与 id 排序后均分到当天的时间槽，并叠加确定性 x 抖动
+    （`hash(node.id + "|2tx")`），同一时间戳不再挤成一条竖线；y 方向在固定高度时间带内用
+    黄金比例低差异序列（`GOLDEN`）加按天相位均匀散布，避免条带/空洞。
+  - 用空间哈希网格做轻量碰撞松弛（`collide`，4 轮 L3 + 3 轮合并），把重叠点推开并夹紧在
+    各自日期切片与时间带内；L2 档案放在子 L3 质心附近并做确定性径向偏移，再与 L3/其他 L2
+    一起参与碰撞避让；无子点的 L2 按日期落入对应切片。L1 类型节点与 L0 root 仍位于时间带
+    上方一行/顶部。
+  - 绘制改为连续日期轴：一条基线 + 每天中心刻度，标签按屏幕间距（`minGap`）自适应抽稀、
+    宽度足够时显示完整日期否则 `MM-DD`；无矩形块填充/描边。时间滑杆/播放只过滤显示，
+    不重排坐标；初始相机按全部节点包围盒自适应缩放并居中，可继续平移缩放。
+  - 3D 视图布局与交互行为不变；`linkVisibleFor` / `isBaseBlocked` / `timelineVisibility`
+    语义未改。

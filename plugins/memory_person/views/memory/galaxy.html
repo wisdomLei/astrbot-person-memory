@@ -24,7 +24,7 @@
     </div>
     <div id="labels"></div>
 
-    <div id="chrome">
+    <div id="chrome" class="tools-collapsed">
       <header class="topbar glass">
         <div class="brand">
           <div class="mark"></div>
@@ -56,6 +56,11 @@
           <button class="view-tab" data-view="health" type="button">健康</button>
         </nav>
         <div class="top-actions">
+          <button class="icon-btn tools-toggle" id="toolsToggleBtn" type="button"
+                  title="展开筛选与工具" aria-expanded="false" aria-controls="typeFilters galaxyTools overviewBar">
+            <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"></path></svg>
+            <span class="tools-badge" id="toolsBadge" hidden></span>
+          </button>
           <label class="search">
             <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.2-3.2"></path></svg>
             <input id="searchInput" type="search" autocomplete="off" placeholder="搜索名字 / 摘要 / 标签…">
@@ -65,6 +70,9 @@
                   aria-pressed="false">3D</button>
           <button class="icon-btn" id="orbitBtn" type="button" title="自转：关" aria-pressed="false">
             <svg viewBox="0 0 24 24"><path d="M20.4 12a8.4 8.4 0 1 1-2.5-6"></path><path d="M20.5 4.5v4.2h-4.2"></path></svg>
+          </button>
+          <button class="icon-btn" id="focusExitTopBtn" type="button" hidden title="退出聚焦子图" aria-label="退出聚焦">
+            <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"></path></svg>
           </button>
           <button class="icon-btn" id="resetBtn" type="button" title="重置视角">
             <svg viewBox="0 0 24 24"><path d="M4 11a8 8 0 1 1 2.4 5.7"></path><path d="M4 5v6h6"></path></svg>

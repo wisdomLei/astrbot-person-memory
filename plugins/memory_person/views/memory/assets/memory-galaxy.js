@@ -102,6 +102,138 @@
     return matches.length === 1 ? matches[0] : null;
   }
 
+  function normalizeParticipantText(value) {
+    let text = String(value == null ? "" : value).trim();
+    try { if (text.normalize) text = text.normalize("NFKC"); } catch (_) { /* ignore */ }
+    return text.toLowerCase().replace(/\s+/g, " ");
+  }
+
+  function isStrongParticipantId(value) {
+    const key = normalizeParticipantText(value);
+    return key.startsWith("wxid_") || key.endsWith("@chatroom")
+      || key.endsWith("@openim") || key.endsWith("@app");
+  }
+
+  function parseParticipant(raw) {
+    const text = String(raw == null ? "" : raw).trim();
+    if (!text) return { raw: "", name: "", id: "" };
+    if (isStrongParticipantId(text)) return { raw: text, name: text, id: text };
+    const match = text.match(/^([\s\S]*?)\s*[（(]([^（）()]+)[）)]\s*$/);
+    if (match) {
+      const id = match[2].trim();
+      if (isStrongParticipantId(id)) {
+        return { raw: text, name: match[1].trim() || text, id };
+      }
+    }
+    return { raw: text, name: text, id: "" };
+  }
+
+  function findParticipantArchive(raw, nodes) {
+    const parsed = parseParticipant(raw);
+    const pool = (Array.isArray(nodes) ? nodes : (scope ? scope.nodes : []))
+      .filter((n) => n && n.layer === 2);
+    if (!pool.length) return null;
+    const personPool = pool.filter((n) => n.type === "person");
+    const key = normalizeParticipantText(parsed.id);
+    if (key) {
+      const strong = pool.find((n) => (n.keys || []).some((k) => normalizeParticipantText(k) === key)
+        || (n.aliases || []).some((a) => isStrongParticipantId(a) && normalizeParticipantText(a) === key));
+      if (strong) return strong;
+    }
+    const nameKey = normalizeParticipantText(parsed.name);
+    if (nameKey) {
+      const exact = personPool.filter((n) => normalizeParticipantText(n.name) === nameKey);
+      if (exact.length) return exact.sort((a, b) => (Number(b.importance) || 0) - (Number(a.importance) || 0))[0];
+      const aliased = personPool.filter((n) => (n.aliases || []).some((a) => normalizeParticipantText(a) === nameKey));
+      if (aliased.length) return aliased.sort((a, b) => (Number(b.importance) || 0) - (Number(a.importance) || 0))[0];
+    }
+    return null;
+  }
+
+  function overviewMayHideParticipants() {
+    if (!scope || state.dataMode !== "overview") return false;
+    const ov = scope.overview;
+    if (!ov) return false;
+    const total = ov.totalNodes != null ? ov.totalNodes : scope.nodes.length;
+    const visible = ov.visibleNodes != null ? ov.visibleNodes : scope.nodes.length;
+    const collapsed = ov.collapsedNodes != null ? ov.collapsedNodes : Math.max(0, total - visible);
+    return collapsed > 0 || total > visible;
+  }
+
+  function renderParticipantChips(participants) {
+    const list = Array.isArray(participants) ? participants.slice(0, 12) : [];
+    const canLoadFull = overviewMayHideParticipants();
+    return list.map((raw) => {
+      const parsed = parseParticipant(raw);
+      const archive = findParticipantArchive(raw);
+      const label = esc(raw);
+      if (archive) {
+        const title = `打开人物档案：${nameOf(archive)}${parsed.id ? "（" + parsed.id + "）" : ""}`;
+        return `<button class="tag neutral participant-chip" type="button" data-participant="${esc(raw)}" title="${esc(title)}">${label}</button>`;
+      }
+      if (canLoadFull) {
+        return `<button class="tag neutral participant-chip pending" type="button" data-participant="${esc(raw)}" title="当前为概览，点击加载完整图谱并查找人物档案">${label}</button>`;
+      }
+      return `<span class="tag neutral participant-chip disabled" aria-disabled="true" title="未找到对应的人物档案">${label}</span>`;
+    }).join("");
+  }
+
+  function ensureParticipantNodeVisible(n) {
+    if (!n || !scope) return;
+    let changed = false;
+    if (state.typeFilters.size && n.layer > 0 && !state.typeFilters.has(n.type)) {
+      state.typeFilters.add(n.type);
+      renderTypeChips();
+      changed = true;
+    }
+    if (isBaseBlocked(n) && state.recentDays > 0) {
+      state.recentDays = 0;
+      const recent = $("recentSelect");
+      if (recent) recent.value = "0";
+      changed = true;
+    }
+    if (isBaseBlocked(n) && state.view === "timeline" && n.__timeMs != null && n.__timeMs > timelineNowMs()) {
+      state.timeCursor = 1;
+      state.playing = false;
+      updatePlayIcon();
+      updateTimelineUI();
+      timelineVisibility();
+      changed = true;
+    }
+    if (changed) {
+      clustersDirty = true;
+      labelsDirty = true;
+      applyVisuals();
+      updateRenderStatus();
+      showToast("已临时取消隐藏该档案的筛选");
+    }
+  }
+
+  async function openParticipant(raw) {
+    if (!scope) return;
+    const parsed = parseParticipant(raw);
+    let target = findParticipantArchive(raw);
+    if (!target && overviewMayHideParticipants()) {
+      showToast("正在加载完整图谱，查找人物档案…");
+      const loaded = await loadFullGraph({ auto: true });
+      if (!loaded || !scope) return;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      if (!scope) return;
+      target = findParticipantArchive(raw);
+    }
+    if (!target) {
+      showToast("未找到对应的人物档案：" + truncate(parsed.name || raw, 24));
+      if (state.selectedId && nodeById.has(state.selectedId)) renderDetail(nodeById.get(state.selectedId));
+      return;
+    }
+    ensureParticipantNodeVisible(target);
+    locateNode(target.id);
+    if (state.view === "focus" && nodeById.has(target.id)) {
+      renderDetail(nodeById.get(target.id));
+      drawer.classList.add("open");
+    }
+  }
+
   async function runAction(button, action, message) {
     button.disabled = true;
     try {
@@ -148,6 +280,9 @@
   const DAY_MS = 86400000;
   const TWO_D_MIN_SCALE = 0.12;
   const TWO_D_MAX_SCALE = 6;
+  // 2D 聚焦布局里 1 跳 / 2 跳节点环的世界半径，同时用于聚焦参考圆环，
+  // 保证参考圆环与节点落在同一个世界坐标上。
+  const FOCUS_RING_RADII_2D = { 1: 92, 2: 196 };
 
   const state = {
     scopeId: null,
@@ -183,6 +318,7 @@
     fullLoadMs: null,
     clusterMode: "off",
     expandedClusters: new Set(),
+    toolsCollapsed: true,
   };
 
   const errors = [];
@@ -235,6 +371,7 @@
   const SCOPE_KEY = "wxbot-galaxy-scope";
   const MODE_KEY = "wxbot-galaxy-mode";
   const LAYOUT_KEY = "wxbot.memoryGalaxy.layout";
+  const TOOLS_KEY = "wxbot-galaxy-tools-collapsed";
   const ORBIT_IDLE_MS = 800;
   const ORBIT_RADIANS_PER_MS = 0.00007;
   let orbitEnabled = false;
@@ -1523,12 +1660,12 @@
       });
     };
     groups[0].forEach((n) => fix(n, 0, 0));
-    place(groups[1], 92, 18);
+    place(groups[1], FOCUS_RING_RADII_2D[1], 18);
     if (hopLimit >= 2) {
-      place(groups[2], 196, 30);
+      place(groups[2], FOCUS_RING_RADII_2D[2], 30);
       place(rest, 286, 42);
     } else {
-      place(rest, 196, 30);
+      place(rest, FOCUS_RING_RADII_2D[2], 30);
     }
     const outer = hopLimit >= 2 ? 350 : 250;
     const scale = clamp(Math.min(d.width, d.height) / (outer * 2), 0.32, 2.2);
@@ -1543,41 +1680,215 @@
     scope.__layout2DKey = "";
     d.simActive = false;
     d.simAlpha = 0;
-    const points = scope.nodes
-      .filter((n) => n.layer === 3)
-      .sort((a, b) => (a.__timeMs ?? scope.__minMs) - (b.__timeMs ?? scope.__minMs) || a.id.localeCompare(b.id));
-    const pointPos = new Map();
     const fix = (n, x, y) => {
       n.__2tx = x; n.__2ty = y;
       n.__2x = x; n.__2y = y;
       n.__2vx = 0; n.__2vy = 0;
     };
-    points.forEach((n) => {
-      const t = normTime(n);
-      const x = -520 + t * 1040;
-      const y = (hash(n.id + "|2tl") - 0.5) * 570;
-      fix(n, x, y);
-      pointPos.set(n.id, { x, y });
+    const points = scope.nodes
+      .filter((n) => n.layer === 3)
+      .sort((a, b) => (a.__timeMs ?? scope.__minMs) - (b.__timeMs ?? scope.__minMs) || a.id.localeCompare(b.id));
+    const dayBuckets = new Map();
+    for (const n of points) {
+      const ms = n.__timeMs ?? scope.__minMs;
+      const day = n.day || new Date(ms).toISOString().slice(0, 10);
+      let bucket = dayBuckets.get(day);
+      if (!bucket) {
+        bucket = { day, ms, points: [] };
+        dayBuckets.set(day, bucket);
+      }
+      bucket.ms = Math.min(bucket.ms, ms);
+      bucket.points.push(n);
+    }
+    const rawDays = [...dayBuckets.values()].sort((a, b) => a.ms - b.ms || a.day.localeCompare(b.day));
+    const maxDayCount = rawDays.reduce((m, b) => Math.max(m, b.points.length), 1);
+    const bandH = clamp(220 + Math.sqrt(maxDayCount) * 22, 280, 760);
+    const bandTop = -bandH / 2;
+    // Continuous adaptive date axis: every day owns a contiguous slice of the
+    // x band whose width grows with sqrt(count). Dense days get room while
+    // sparse days stay narrow instead of turning into isolated blocks. When
+    // there are many sparse days the widths shrink together so the band keeps
+    // a readable aspect ratio instead of stretching into a thin line.
+    const DAY_BASE = 58, DAY_K = 27, DAY_MAX = 640, BAND_ASPECT = 7;
+    const rawWidth = (count) => clamp(DAY_BASE + Math.sqrt(count) * DAY_K, DAY_BASE, DAY_MAX);
+    const rawTotal = rawDays.reduce((sum, b) => sum + rawWidth(b.points.length), 0) || 1;
+    const widthFactor = clamp((bandH * BAND_ASPECT) / rawTotal, 0.12, 1.35);
+    let cursorX = 0;
+    const days = [];
+    for (const bucket of rawDays) {
+      const count = bucket.points.length;
+      const w = Math.max(16, rawWidth(count) * widthFactor);
+      days.push({
+        day: bucket.day,
+        ms: bucket.ms,
+        x0: cursorX,
+        x1: cursorX + w,
+        cx: cursorX + w / 2,
+        w,
+        count,
+        points: bucket.points,
+      });
+      cursorX += w;
+    }
+    const totalW = Math.max(1, cursorX);
+    const shift = -totalW / 2;
+    for (const day of days) {
+      day.x0 += shift; day.x1 += shift; day.cx += shift;
+    }
+    const bandBottom = bandH / 2;
+    const GOLDEN = 0.6180339887498949;
+    const pointPos = new Map();
+    const l3Items = [];
+    days.forEach((day, di) => {
+      const count = day.points.length;
+      const slotW = day.w / Math.max(1, count);
+      const phase = (di * 0.37 + hash(day.day + "|2tphase")) % 1;
+      day.points.forEach((n, i) => {
+        // Local time-slot jitter: memories sharing one timestamp fan out over
+        // the day's slice instead of stacking on a single vertical line.
+        const slot = (i + 0.5) / count;
+        const jx = (hash(n.id + "|2tx") - 0.5) * Math.min(slotW * 0.55, 12);
+        const x = day.x0 + slot * day.w + jx;
+        const fy = (phase + i * GOLDEN + hash(n.id + "|2ty") * 0.06) % 1;
+        const y = bandTop + (0.06 + fy * 0.88) * bandH;
+        const item = {
+          id: n.id, node: n, x, y, seq: l3Items.length,
+          minDist: 11,
+          minX: day.x0 + 2, maxX: day.x1 - 2,
+          minY: bandTop + 6, maxY: bandBottom - 6,
+        };
+        l3Items.push(item);
+        pointPos.set(n.id, { x, y });
+      });
     });
-    for (const n of scope.nodes) {
-      if (n.layer === 2) {
-        const kids = [...(adj.get(n.id) || [])]
-          .map((id) => pointPos.get(id)).filter(Boolean);
-        if (kids.length) {
-          const mx = kids.reduce((sum, item) => sum + item.x, 0) / kids.length;
-          const my = kids.reduce((sum, item) => sum + item.y, 0) / kids.length;
-          fix(n, mx, my);
-        } else {
-          fix(n, -520 + normTime(n) * 1040, (hash(n.id + "|2tl") - 0.5) * 570);
+    // Lightweight spatial-hash collision relaxation: push overlapping dots
+    // apart a few passes while keeping each dot inside its day slice and band.
+    const collide = (items, passes) => {
+      const CELL = 18;
+      for (let pass = 0; pass < passes; pass++) {
+        const grid = new Map();
+        for (const it of items) {
+          const key = `${Math.floor(it.x / CELL)},${Math.floor(it.y / CELL)}`;
+          let cell = grid.get(key);
+          if (!cell) { cell = []; grid.set(key, cell); }
+          cell.push(it);
+        }
+        for (const it of items) {
+          const gx = Math.floor(it.x / CELL), gy = Math.floor(it.y / CELL);
+          for (let ox = -1; ox <= 1; ox++) {
+            for (let oy = -1; oy <= 1; oy++) {
+              const cell = grid.get(`${gx + ox},${gy + oy}`);
+              if (!cell) continue;
+              for (const other of cell) {
+                if (other.seq <= it.seq) continue;
+                const dx = it.x - other.x, dy = it.y - other.y;
+                const minDist = Math.max(it.minDist, other.minDist);
+                const distSq = dx * dx + dy * dy;
+                if (distSq >= minDist * minDist) continue;
+                const dist = Math.sqrt(distSq);
+                let ux, uy;
+                if (dist > 0.001) {
+                  ux = dx / dist; uy = dy / dist;
+                } else {
+                  ux = hash(it.id + "|2tcx") - 0.5;
+                  uy = hash(it.id + "|2tcy") - 0.5;
+                  const l = Math.hypot(ux, uy) || 1;
+                  ux /= l; uy /= l;
+                }
+                const push = (minDist - dist) * 0.5;
+                it.x += ux * push; it.y += uy * push;
+                other.x -= ux * push; other.y -= uy * push;
+              }
+            }
+          }
+        }
+        for (const it of items) {
+          it.x = clamp(it.x, it.minX, it.maxX);
+          it.y = clamp(it.y, it.minY, it.maxY);
         }
       }
+    };
+    collide(l3Items, 4);
+    const l2Items = [];
+    const dayByMs = (ms) => {
+      if (!days.length) return null;
+      let lo = 0, hi = days.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (ms <= days[mid].ms) hi = mid; else lo = mid + 1;
+      }
+      return days[lo];
+    };
+    for (const n of scope.nodes) {
+      if (n.layer !== 2) continue;
+      const kids = [...(adj.get(n.id) || [])]
+        .map((id) => pointPos.get(id))
+        .filter(Boolean);
+      let x, y;
+      if (kids.length) {
+        // Put the archive near its memories' centroid, nudged off the dots.
+        const mx = kids.reduce((sum, item) => sum + item.x, 0) / kids.length;
+        const my = kids.reduce((sum, item) => sum + item.y, 0) / kids.length;
+        const ang = hash(n.id + "|2tla") * Math.PI * 2;
+        const off = 14 + hash(n.id + "|2tld") * 16;
+        x = mx + Math.cos(ang) * off;
+        y = my + Math.sin(ang) * off;
+      } else {
+        const ms = n.__latestMs != null ? n.__latestMs : (n.__timeMs ?? scope.__minMs);
+        const day = dayByMs(ms);
+        x = (day ? day.cx : 0) + (hash(n.id + "|2tox") - 0.5) * 36;
+        y = bandTop + (0.12 + hash(n.id + "|2toy") * 0.76) * bandH;
+      }
+      l2Items.push({
+        id: n.id, node: n, x, y, seq: l3Items.length + l2Items.length,
+        minDist: 20,
+        minX: days.length ? days[0].x0 : -200,
+        maxX: days.length ? days[days.length - 1].x1 : 200,
+        minY: bandTop + 8, maxY: bandBottom - 8,
+      });
+    }
+    collide(l3Items.concat(l2Items), 3);
+    for (const it of l3Items.concat(l2Items)) {
+      fix(it.node, it.x, it.y);
+      if (it.node.layer === 3) pointPos.set(it.node.id, { x: it.x, y: it.y });
     }
     const typeNodes = scope.nodes.filter((n) => n.layer === 1).sort((a, b) => a.type.localeCompare(b.type));
-    typeNodes.forEach((n, i) => { fix(n, -460 + i * 230, -360); });
+    const typeY = bandTop - 84;
+    const typeSpan = Math.max(0, typeNodes.length - 1) * 230;
+    typeNodes.forEach((n, i) => { fix(n, -typeSpan / 2 + i * 230, typeY); });
     for (const n of scope.nodes) {
-      if (n.layer === 0) fix(n, 0, -425);
+      if (n.layer === 0) fix(n, 0, typeY - 70);
     }
-    animate2DCamera(0, -30, clamp(Math.min(d.width / 1320, d.height / 950), 0.24, 1.4), 360);
+    const axisY = bandBottom + 34;
+    const axisDays = days.map((day) => ({
+      day: day.day, ms: day.ms, x0: day.x0, x1: day.x1, cx: day.cx, count: day.count,
+    }));
+    scope.__timelineAxis = {
+      x0: days.length ? days[0].x0 : 0,
+      x1: days.length ? days[days.length - 1].x1 : 0,
+      y: axisY,
+      bandTop,
+      bandBottom,
+      days: axisDays,
+    };
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, count = 0;
+    for (const n of scope.nodes) {
+      if (!Number.isFinite(n.__2x) || !Number.isFinite(n.__2y)) continue;
+      minX = Math.min(minX, n.__2x);
+      maxX = Math.max(maxX, n.__2x);
+      minY = Math.min(minY, n.__2y);
+      maxY = Math.max(maxY, n.__2y);
+      count++;
+    }
+    if (count) {
+      const padX = 90, padY = 100;
+      const bw = Math.max(120, maxX - minX + padX * 2);
+      const bh = Math.max(120, maxY - minY + padY * 2);
+      const scale = clamp(Math.min(d.width / bw, d.height / bh), TWO_D_MIN_SCALE, 2.6);
+      animate2DCamera((minX + maxX) / 2, (minY + maxY) / 2, scale, 360);
+    } else {
+      animate2DCamera(0, 0, 0.85, 360);
+    }
     labelsDirty = true;
     d.needsRender = true;
   }
@@ -1592,13 +1903,17 @@
 
   function nodeScreenRadius2D(n, scale, vis) {
     const z = clamp(scale || 0.85, TWO_D_MIN_SCALE, TWO_D_MAX_SCALE);
-    let r = nodeRadiusWorld2D(n) * stateScale(n, vis || n.__vis || "normal") * z;
+    const viewVis = vis || n.__vis || "normal";
+    let r = nodeRadiusWorld2D(n) * stateScale(n, viewVis) * z;
     if (n.layer === 3 && scope && scope.nodes.length > 600) {
       // Dense full graphs converge memory dots so edges and entity dots stay readable.
       r *= clamp(1 - (scope.nodes.length - 600) / 16000, 0.78, 1);
     }
     const maxR = n.layer === 0 ? 26 : n.layer === 1 ? 15 : n.layer === 2 ? 10 : 6;
-    return Math.min(r, maxR);
+    let out = Math.min(r, maxR);
+    if (n.layer === 3 && z < 0.5 && viewVis === "normal" && state.view !== "timeline") out *= 0.75;
+    if (n.layer === 3 && state.view === "timeline") out = Math.max(out, 2.2);
+    return out;
   }
 
   function nodeColor2D(n) {
@@ -1661,21 +1976,65 @@
     return clamp(18 + Math.sqrt(cluster ? cluster.count : 1) * 2.4, 18, 72);
   }
 
-  function collectCandidates2D(cx, cy) {
+  function pickRadius2D(n, r, opts = {}) {
+    const timeline = state.view === "timeline";
+    const touch = opts.pointerType === "touch" || opts.pointerType === "pen";
+    let minR;
+    if (timeline) minR = n.layer === 3 ? 15 : n.layer === 2 ? 16 : Math.max(12, r + 5);
+    else minR = n.layer === 3 ? 11 : n.layer === 2 ? 12 : Math.max(10, r + 4);
+    if (opts.hover) minR += 2;
+    if (touch) minR += 5;
+    return Math.max(minR, r + 3);
+  }
+
+  function snapRadius2D(opts = {}) {
+    const timeline = state.view === "timeline";
+    const touch = opts.pointerType === "touch" || opts.pointerType === "pen";
+    let radius = timeline ? 34 : 27;
+    if (opts.hover) radius -= 4;
+    if (touch) radius += 5;
+    return radius;
+  }
+
+  function collectCandidates2D(cx, cy, opts = {}) {
     const d = twoD;
     if (!d || !scope) return [];
     const nodeHits = [];
+    const seenNodes = new Set();
+    let nearestNode = null;
+    let nearestDist = Infinity;
     for (const n of scope.nodes) {
       if (isBlocked(n)) continue;
       if (!Number.isFinite(n.__2x) || !Number.isFinite(n.__2y)) continue;
       const p = worldToScreen2D(n.__2x, n.__2y);
       if (p.x < -80 || p.x > d.width + 80 || p.y < -80 || p.y > d.height + 80) continue;
       const r = nodeScreenRadius2D(n, d.cam.scale, n.__vis || "normal");
-      const hitR = Math.max(6, r + 3);
+      const hitR = pickRadius2D(n, r, opts);
       const dist = Math.hypot(p.x - cx, p.y - cy);
-      if (dist <= hitR) nodeHits.push({ kind: "node", node: n, dist });
+      if (dist < nearestDist) { nearestDist = dist; nearestNode = n; }
+      if (dist <= hitR) {
+        nodeHits.push({ kind: "node", node: n, dist });
+        seenNodes.add(n.id);
+      }
     }
-    nodeHits.sort((a, b) => a.dist - b.dist);
+    if (state.showLabels && acceptedLabels.length) {
+      for (const item of acceptedLabels) {
+        const n = item.node;
+        if (!n || seenNodes.has(n.id) || isBlocked(n)) continue;
+        if (!Number.isFinite(n.__2x) || !Number.isFinite(n.__2y)) continue;
+        const p = worldToScreen2D(n.__2x, n.__2y);
+        const anchorX = p.x;
+        const anchorY = p.y - (item.lift || 0);
+        const hw = (item.boxW || 60) / 2 + 4;
+        const hh = (item.boxH || 18) / 2 + 4;
+        if (Math.abs(cx - anchorX) <= hw && Math.abs(cy - anchorY) <= hh) {
+          nodeHits.push({ kind: "node", node: n, dist: 0, viaLabel: true });
+          seenNodes.add(n.id);
+        }
+      }
+    }
+    nodeHits.sort((a, b) => a.dist - b.dist
+      || (b.viaLabel ? 1 : 0) - (a.viaLabel ? 1 : 0));
 
     const clusterHits = [];
     if (state.clusterMode !== "off" && state.view === "galaxy" && scope.__clusters) {
@@ -1708,6 +2067,10 @@
       if (dist <= EDGE_PICK_RADIUS + 1) edgeHits.push({ kind: "edge", edge: e, dist });
     }
     edgeHits.sort((a, b) => a.dist - b.dist);
+    if (!nodeHits.length && !clusterHits.length && !edgeHits.length
+      && nearestNode && nearestDist <= snapRadius2D(opts)) {
+      return [{ kind: "node", node: nearestNode, dist: nearestDist, snapped: true }];
+    }
     return nodeHits.concat(clusterHits, edgeHits);
   }
 
@@ -1725,14 +2088,14 @@
     }
   }
 
-  function schedule2DHoverPick(sx, sy) {
+  function schedule2DHoverPick(sx, sy, pointerType) {
     const d = twoD;
     if (!d) return;
     if (d.pickFrame) return;
     d.pickFrame = requestAnimationFrame(() => {
       d.pickFrame = 0;
       if (!twoD || !scope || twoD.dragging || (twoD.pointerDown && twoD.pointerDown.moved)) return;
-      const candidates = collectCandidates2D(sx, sy);
+      const candidates = collectCandidates2D(sx, sy, { hover: true, pointerType });
       twoD.hoverCandidates = candidates;
       apply2DPickHover(candidates);
     });
@@ -1748,6 +2111,19 @@
     if (candidates.length === 1) {
       activateCandidate(candidates[0]);
       return;
+    }
+    const nodeHits = candidates.filter((c) => c.kind === "node");
+    if (nodeHits.length) {
+      const nearest = nodeHits[0];
+      const second = nodeHits[1] || null;
+      const nonNode = candidates.length - nodeHits.length;
+      const clearlyNearest = nearest.dist <= 3
+        || (!second && !nonNode)
+        || (second && !nonNode && second.dist > nearest.dist * 1.35);
+      if (clearlyNearest) {
+        activateCandidate(nearest);
+        return;
+      }
     }
     openPickMenu(candidates, ev.clientX, ev.clientY);
   }
@@ -1772,8 +2148,13 @@
       const menu = $("pickMenu");
       d.closedMenuOnDown = !!(menu && menu.classList.contains("open"));
       if (d.closedMenuOnDown) closePickMenu();
+      const rect = canvas.getBoundingClientRect();
       d.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-      d.pointerDown = { x: ev.clientX, y: ev.clientY, t: performance.now(), moved: false };
+      d.pointerDown = {
+        x: ev.clientX, y: ev.clientY,
+        localX: ev.clientX - rect.left, localY: ev.clientY - rect.top,
+        t: performance.now(), moved: false, pointerType: ev.pointerType || "mouse",
+      };
       d.dragLast = { x: ev.clientX, y: ev.clientY };
       if (d.pointers.size === 2) {
         const pts = [...d.pointers.values()];
@@ -1809,7 +2190,8 @@
       if (d.pointerDown) {
         const dx = ev.clientX - d.pointerDown.x;
         const dy = ev.clientY - d.pointerDown.y;
-        if (!d.pointerDown.moved && Math.hypot(dx, dy) > 4) {
+        const dragThreshold = (d.pointerDown.pointerType === "touch" || d.pointerDown.pointerType === "pen") ? 9 : 5;
+        if (!d.pointerDown.moved && Math.hypot(dx, dy) > dragThreshold) {
           d.pointerDown.moved = true;
           d.dragging = true;
           d.root.classList.add("dragging");
@@ -1833,18 +2215,19 @@
           return;
         }
       }
-      schedule2DHoverPick(localX, localY);
+      schedule2DHoverPick(localX, localY, ev.pointerType);
     });
 
     const endPointer = (ev) => {
       const rect = canvas.getBoundingClientRect();
-      const wasClick = d.pointerDown && !d.pointerDown.moved && !d.closedMenuOnDown;
+      const down = d.pointerDown;
+      const wasClick = down && !down.moved && !d.closedMenuOnDown;
       const localX = ev.clientX - rect.left;
       const localY = ev.clientY - rect.top;
       d.pointers.delete(ev.pointerId);
       if (d.pointers.size < 2) d.pinch = null;
       try { canvas.releasePointerCapture(ev.pointerId); } catch (_) { /* ignore */ }
-      if (d.pointerDown && d.pointerDown.moved) {
+      if (down && down.moved) {
         d.pointerDown = null;
         d.dragging = false;
         d.root.classList.remove("dragging");
@@ -1856,7 +2239,14 @@
       d.dragging = false;
       d.closedMenuOnDown = false;
       if (ev.type === "pointerup" && wasClick) {
-        const candidates = collectCandidates2D(localX, localY);
+        const pointerType = down ? down.pointerType : (ev.pointerType || "mouse");
+        let candidates = [];
+        if (down && Number.isFinite(down.localX) && Number.isFinite(down.localY)) {
+          candidates = collectCandidates2D(down.localX, down.localY, { pointerType });
+        }
+        if (!candidates.length && (!down || Math.hypot(localX - down.localX, localY - down.localY) > 0.5)) {
+          candidates = collectCandidates2D(localX, localY, { pointerType });
+        }
         handle2DClick(ev, candidates);
       }
     };
@@ -1899,35 +2289,29 @@
     const visibleBox = (p) => p.x >= -120 && p.x <= width + 120 && p.y >= -120 && p.y <= height + 120;
 
     if (state.view === "timeline") {
-      const a = worldToScreen2D(-520, 0);
-      const b = worldToScreen2D(520, 0);
-      ctx.save();
-      ctx.strokeStyle = palette.accent;
-      ctx.globalAlpha = 0.28;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(a.x, a.y);
-      ctx.lineTo(b.x, b.y);
-      ctx.stroke();
-      ctx.globalAlpha = 0.55;
-      ctx.fillStyle = palette.muted;
-      ctx.font = '10px system-ui, "Segoe UI", sans-serif';
-      ctx.textAlign = "center";
-      ctx.textBaseline = "bottom";
-      for (let i = 0; i <= 4; i++) {
-        const t = i / 4;
-        const wx = -520 + t * 1040;
-        const p = worldToScreen2D(wx, 0);
-        ctx.globalAlpha = 0.25;
+      const axis = scope.__timelineAxis;
+      if (axis && axis.days && axis.days.length) {
+        const a0 = worldToScreen2D(axis.x0, axis.y);
+        const a1 = worldToScreen2D(axis.x1, axis.y);
+        ctx.save();
+        ctx.strokeStyle = palette.muted;
+        ctx.lineWidth = 1;
+        ctx.globalAlpha = 0.32;
         ctx.beginPath();
-        ctx.moveTo(p.x, p.y - 8);
-        ctx.lineTo(p.x, p.y + 8);
+        ctx.moveTo(a0.x, a0.y);
+        ctx.lineTo(a1.x, a1.y);
         ctx.stroke();
-        ctx.globalAlpha = 0.55;
-        const ms = scope.__minMs + t * (scope.__maxMs - scope.__minMs);
-        ctx.fillText(new Date(ms).toISOString().slice(0, 10), p.x, p.y - 12);
+        ctx.globalAlpha = 0.5;
+        ctx.beginPath();
+        for (const day of axis.days) {
+          const p = worldToScreen2D(day.cx, axis.y);
+          if (p.x < -40 || p.x > width + 40) continue;
+          ctx.moveTo(p.x, p.y);
+          ctx.lineTo(p.x, p.y + 6);
+        }
+        ctx.stroke();
+        ctx.restore();
       }
-      ctx.restore();
     }
 
     const anyHover = !!(state.hoverId || state.hoverEdge);
@@ -1997,8 +2381,7 @@
       if (!visibleBox(p)) continue;
       const vis = n.__vis || "normal";
       const color = nodeColor2D(n);
-      let r = nodeScreenRadius2D(n, d.cam.scale, vis);
-      if (d.cam.scale < 0.5 && n.layer === 3 && vis === "normal") r *= 0.75;
+      const r = nodeScreenRadius2D(n, d.cam.scale, vis);
       if (r < 0.45) continue;
       const alpha = vis === "ghost" ? 0.18 : vis === "dim" ? 0.42 : 0.92;
       ctx.globalAlpha = alpha;
@@ -2065,6 +2448,34 @@
         ctx.stroke();
       }
     }
+    if (state.view === "timeline") {
+      const axis = scope.__timelineAxis;
+      if (axis && axis.days && axis.days.length) {
+        ctx.save();
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        let lastX = -Infinity;
+        const minGap = 64;
+        for (const day of axis.days) {
+          const p = worldToScreen2D(day.cx, axis.y + 13);
+          if (p.x < -80 || p.x > width + 80) continue;
+          if (p.x - lastX < minGap) continue;
+          const dayPx = Math.abs(day.x1 - day.x0) * d.cam.scale;
+          const full = dayPx >= 76;
+          const text = full ? day.day : day.day.slice(5);
+          ctx.font = `${full ? 10 : 9}px system-ui, "Segoe UI", sans-serif`;
+          const tw = ctx.measureText(text).width;
+          ctx.globalAlpha = 0.58;
+          ctx.fillStyle = palette.bg0;
+          ctx.fillRect(p.x - tw / 2 - 4, p.y - 1, tw + 8, 14);
+          ctx.globalAlpha = 0.88;
+          ctx.fillStyle = palette.muted;
+          ctx.fillText(text, p.x, p.y);
+          lastX = p.x;
+        }
+        ctx.restore();
+      }
+    }
     ctx.globalAlpha = 1;
   }
 
@@ -2100,8 +2511,10 @@
     const d = twoD;
     if (!d) return [];
     const cam = d.cam;
+    const timeline = state.view === "timeline";
     const zoomFactor = clamp(cam.scale / 0.8, 0.35, 1.5);
     let maxCount = Math.max(8, Math.round(clamp(72 * zoomFactor, 10, 96)));
+    if (timeline) maxCount = Math.min(maxCount, 24);
     if (state.clusterMode !== "off" && state.view === "galaxy") maxCount = Math.max(maxCount, 48);
     const candidates = [];
     const seen = new Set();
@@ -2111,9 +2524,10 @@
       if (!Number.isFinite(n.__2x) || !Number.isFinite(n.__2y)) return;
       const apparent = baseScale(n) * cam.scale * (n.layer === 0 ? 2.6 : n.layer === 1 ? 1.5 : 1.2);
       if (!force) {
-        const minApparent = n.layer === 0 ? 0 : n.layer === 1 ? 0.9 : n.layer === 2 ? 1.35 : 2.1;
+        const minApparent = n.layer === 0 ? 0 : n.layer === 1 ? 0.9 : n.layer === 2 ? 1.35
+          : (timeline ? 3.0 : 2.1);
         if (apparent < minApparent) return;
-        if (n.layer === 3 && cam.scale < 0.42) return;
+        if (n.layer === 3 && cam.scale < (timeline ? 0.5 : 0.42)) return;
       }
       const p = project(n.__2x, n.__2y);
       if (p.x < -100 || p.x > width + 100 || p.y < -60 || p.y > height + 60) return;
@@ -2415,6 +2829,7 @@
     if (d.needsRender || active) {
       draw2D();
       updateLabels();
+      if (state.view === "focus") updateFocusGuide();
     }
     if (active) updateRenderStatus();
   }
@@ -2903,7 +3318,12 @@
   function updateOverviewBar() {
     const bar = $("overviewBar");
     if (!bar) return;
-    if (!scope) { bar.hidden = true; return; }
+    if (!scope) {
+      bar.hidden = true;
+      updateToolsToggle();
+      syncChromeHeight();
+      return;
+    }
     bar.hidden = false;
     const textEl = $("overviewText");
     const loadBtn = $("loadFullBtn");
@@ -2914,6 +3334,8 @@
       loadBtn.hidden = true;
       backBtn.hidden = true;
       bar.classList.remove("full");
+      updateToolsToggle();
+      syncChromeHeight();
       return;
     }
     const ov = scope.overview;
@@ -2936,6 +3358,8 @@
       backBtn.hidden = false;
       bar.classList.add("full");
     }
+    updateToolsToggle();
+    syncChromeHeight();
   }
 
   function startFullLoadTicker() {
@@ -3042,6 +3466,8 @@
     const exitBtn = $("focusExitBtn");
     const active = !!(scope && (state.subgraphCenter || (state.view === "focus" && state.selectedId)));
     if (exitBtn) exitBtn.hidden = !active;
+    const topExit = $("focusExitTopBtn");
+    if (topExit) topExit.hidden = !(active && state.toolsCollapsed);
     const hopSelect = $("hopSelect");
     if (hopSelect) hopSelect.value = state.focusHops;
   }
@@ -3102,6 +3528,7 @@
     scope.__layout2DKey = "";
     scope.__partitions = null;
     scope.__partitionSig = "";
+    scope.__timelineAxis = null;
     nodeById = new Map(scope.nodes.map((n) => [n.id, n]));
     edgeById = new Map(scope.edges.map((e) => [e.id, e]));
     let maxEntityImp = 0, maxPointImp = 0;
@@ -3460,6 +3887,7 @@
     scope.__layout2DKey = "";
     scope.__partitions = null;
     scope.__partitionSig = "";
+    scope.__timelineAxis = null;
     if (!is2DMode()) disposePartitionObjects();
     if (state.view === "focus" || state.view === "timeline") {
       labelsDirty = true;
@@ -3596,6 +4024,46 @@
     document.documentElement.style.setProperty("--chrome-top", Math.round(bottom + 6) + "px");
   }
 
+  function loadToolsPreference() {
+    const saved = readStore(TOOLS_KEY);
+    state.toolsCollapsed = saved !== "0";
+  }
+
+  function updateToolsToggle() {
+    const chrome = $("chrome");
+    if (chrome) chrome.classList.toggle("tools-collapsed", state.toolsCollapsed);
+    const btn = $("toolsToggleBtn");
+    if (btn) {
+      btn.setAttribute("aria-expanded", state.toolsCollapsed ? "false" : "true");
+      btn.title = state.toolsCollapsed ? "展开筛选与工具" : "收起筛选与工具";
+    }
+    const badge = $("toolsBadge");
+    if (badge) {
+      let text = "";
+      if (state.toolsCollapsed && scope) {
+        if (state.loadingFull) text = "…";
+        else if (state.dataMode === "full") text = "完整";
+        else if (state.overview && ((state.overview.collapsedNodes || 0) > 0
+          || (state.overview.totalNodes || 0) > (state.overview.visibleNodes || 0))) text = "概览";
+      }
+      badge.hidden = !text;
+      badge.textContent = text;
+      badge.title = text === "概览" ? "当前为概览，展开可加载完整图谱"
+        : text === "完整" ? "当前为完整图谱" : "";
+    }
+    updateFocusControls();
+  }
+
+  function setToolsCollapsed(collapsed, opts = {}) {
+    state.toolsCollapsed = !!collapsed;
+    writeStore(TOOLS_KEY, state.toolsCollapsed ? "1" : "0");
+    updateToolsToggle();
+    syncChromeHeight();
+    labelsDirty = true;
+    if (twoD) twoD.needsRender = true;
+    if (!opts.silent) showToast(state.toolsCollapsed ? "筛选与工具已收起" : "筛选与工具已展开");
+  }
+
   function normTime(n) {
     if (n.__timeMs == null) return 0;
     const span = scope.__maxMs - scope.__minMs || 1;
@@ -3622,18 +4090,42 @@
     const guide = $("focusGuide");
     if (!guide) return;
     if (state.view !== "focus") { guide.classList.remove("show"); return; }
-    const height = is2DMode() && twoD ? twoD.height
+    const use2D = is2DMode() && twoD;
+    const height = use2D ? twoD.height
       : ((graph && graph.height && graph.height()) || window.innerHeight);
-    const scale = is2DMode() && twoD
+    const scale = use2D
       ? twoD.cam.scale
       : (height / 2) / (620 * Math.tan((25 * Math.PI) / 180));
-    [["fgRing1", 88], ["fgRing2", 186]].forEach(([id, radius]) => {
+    // 2D 下参考圆环和圆心必须跟随 Canvas 相机（worldToScreen2D）平移/缩放，
+    // 否则拖动或滚轮后圆环仍停在屏幕中心，与节点和标签错位。
+    const center = use2D ? worldToScreen2D(0, 0) : null;
+    const rings = use2D
+      ? [["fgRing1", FOCUS_RING_RADII_2D[1]], ["fgRing2", FOCUS_RING_RADII_2D[2]]]
+      : [["fgRing1", 88], ["fgRing2", 186]];
+    rings.forEach(([id, radius]) => {
       const el = $(id);
       if (!el) return;
       const size = 2 * radius * scale;
       el.style.width = size.toFixed(0) + "px";
       el.style.height = size.toFixed(0) + "px";
+      if (center) {
+        el.style.left = center.x.toFixed(1) + "px";
+        el.style.top = center.y.toFixed(1) + "px";
+      } else {
+        el.style.left = "";
+        el.style.top = "";
+      }
     });
+    const dot = guide.querySelector(".fg-center");
+    if (dot) {
+      if (center) {
+        dot.style.left = center.x.toFixed(1) + "px";
+        dot.style.top = center.y.toFixed(1) + "px";
+      } else {
+        dot.style.left = "";
+        dot.style.top = "";
+      }
+    }
     guide.classList.add("show");
   }
 
@@ -4922,8 +5414,14 @@
     if (state.view === "galaxy" || state.view === "health") {
       flyGalaxy(850);
     } else if (state.view === "timeline") {
-      if (is2DMode()) fit2DCamera(true);
-      else if (graph) graph.cameraPosition({ x: -1080, y: 250, z: -240 }, { x: 0, y: 0, z: 0 }, 800);
+      if (is2DMode()) {
+        // Keep the user's pan/zoom in the 2D timeline; a near miss on a small
+        // node should clear the selection, not snap the camera back to overview.
+        if (twoD) twoD.needsRender = true;
+        labelsDirty = true;
+      } else if (graph) {
+        graph.cameraPosition({ x: -1080, y: 250, z: -240 }, { x: 0, y: 0, z: 0 }, 800);
+      }
     }
   }
 
@@ -5546,7 +6044,7 @@
         <span class="txt">${esc(truncate(p.summary || p.name, 90))}</span>
       </button>`).join("");
     const tags = (n.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join("");
-    const people = (n.participants || []).slice(0, 12).map((t) => `<span class="tag neutral">${esc(t)}</span>`).join("");
+    const people = renderParticipantChips(n.participants);
     drawerScroll.innerHTML = `
       <h2 class="detail-title">${esc(n.name)}</h2>
       <div class="detail-sub">${esc(n.summary || "暂无摘要")}</div>
@@ -5558,7 +6056,7 @@
         <dt>修订</dt><dd>${n.revisions || 0}</dd>
       </div>
       ${tags ? `<div class="section"><div class="section-head"><h3>标签</h3></div><div class="tags">${tags}</div></div>` : ""}
-      ${people ? `<div class="section"><div class="section-head"><h3>参与者</h3><span class="count">${people.length ? (n.participants || []).length : 0}</span></div><div class="tags">${people}</div></div>` : ""}
+      ${people ? `<div class="section"><div class="section-head"><h3>参与者</h3><span class="count">${(n.participants || []).length}</span></div><div class="tags">${people}</div></div>` : ""}
       ${n.review || n.reviewPatch ? `<div class="section" id="reviewSection">
         <div class="section-head"><h3>证据复核</h3><span class="count">${esc(REVIEW_LABELS[n.review] || n.review || "已过期")}</span></div>
         <div class="empty-note">${esc(n.reviewNote || "夜间复核标记了这条档案。")}</div>
@@ -5575,6 +6073,9 @@
       <div class="section"><div class="section-head"><h3>操作</h3></div>${actionRow()}</div>`;
     drawerScroll.querySelectorAll(".point-row").forEach((row) => {
       row.addEventListener("click", () => selectNode(row.dataset.id, { open: true, focusCamera: true }));
+    });
+    drawerScroll.querySelectorAll("[data-participant]").forEach((btn) => {
+      btn.addEventListener("click", () => openParticipant(btn.dataset.participant));
     });
     const archive = n.id.split("|")[2];
     const adopt = $("adoptPatch");
@@ -5603,7 +6104,7 @@
       .map((e) => nodeById.get(endId(e.source)))
       .filter(Boolean);
     const tags = (n.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join("");
-    const people = (n.participants || []).slice(0, 12).map((t) => `<span class="tag neutral">${esc(t)}</span>`).join("");
+    const people = renderParticipantChips(n.participants);
     drawerScroll.innerHTML = `
       <h2 class="detail-title">${esc(n.summary || n.name)}</h2>
       <div class="detail-sub">${esc(truncate(n.content, 160))}</div>
@@ -5628,6 +6129,9 @@
         <div class="empty-note">该记忆没有证据消息 ID（evidence=0），无法跳转到原始消息。</div>
       </div>
       <div class="section"><div class="section-head"><h3>操作</h3></div>${actionRow()}</div>`;
+    drawerScroll.querySelectorAll("[data-participant]").forEach((btn) => {
+      btn.addEventListener("click", () => openParticipant(btn.dataset.participant));
+    });
     drawerScroll.querySelectorAll("[data-goto]").forEach((btn) => {
       btn.addEventListener("click", () => {
         selectNode(btn.dataset.goto, { open: true, focusCamera: false });
@@ -6107,6 +6611,10 @@
     }
     const focusExitBtn = $("focusExitBtn");
     if (focusExitBtn) focusExitBtn.addEventListener("click", clearSelection);
+    const focusExitTopBtn = $("focusExitTopBtn");
+    if (focusExitTopBtn) focusExitTopBtn.addEventListener("click", clearSelection);
+    const toolsToggleBtn = $("toolsToggleBtn");
+    if (toolsToggleBtn) toolsToggleBtn.addEventListener("click", () => setToolsCollapsed(!state.toolsCollapsed));
     const nodesBtn = $("nodesBtn");
     if (nodesBtn) nodesBtn.addEventListener("click", openNodeList);
     const nodeListClose = $("nodeListClose");
@@ -6308,6 +6816,7 @@
     applyOrbitButton();
     loadModePreference();
     loadLayoutPreference();
+    loadToolsPreference();
     if (is2DMode()) {
       if ($("graph2d")) $("graph2d").hidden = false;
       if ($("graph")) $("graph").hidden = true;
@@ -6319,6 +6828,7 @@
     syncGraphSize();
     applyModeButton();
     applyLayoutSelect();
+    updateToolsToggle();
     bindChrome();
     updateThemeButton();
     setupDust();
