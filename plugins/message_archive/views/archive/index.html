@@ -16,11 +16,13 @@
     </div>
     <div class="head-actions">
       <span class="badge" id="roleBadge">读取中…</span>
+      <button class="btn ghost" id="backfillRemoteBtn" type="button" hidden>回填远端媒体</button>
+      <button class="btn ghost" id="refreshNamesBtn" type="button" hidden>刷新群名</button>
       <button class="btn ghost" id="refreshBtn" type="button">刷新</button>
     </div>
   </header>
 
-  <section class="overview card" id="overview">
+  <section class="overview card" id="overview" aria-label="归档概览" aria-live="polite">
     <p class="empty loading">正在读取归档概览…</p>
   </section>
 
@@ -30,7 +32,7 @@
         <h2>会话</h2>
         <span class="muted" id="sessionCount"></span>
       </div>
-      <div class="session-list" id="sessionList">
+      <div class="session-list" id="sessionList" aria-label="会话列表">
         <p class="empty loading">加载中…</p>
       </div>
     </aside>
@@ -43,7 +45,7 @@
         </div>
         <div class="toolbar">
           <label class="inline-field">日期
-            <select id="daySelect" disabled></select>
+            <select id="daySelect" aria-label="选择日期" disabled></select>
           </label>
           <button class="btn tiny ghost" id="prevDayBtn" type="button" disabled>前一天</button>
           <button class="btn tiny ghost" id="nextDayBtn" type="button" disabled>后一天</button>
@@ -56,22 +58,22 @@
       <section class="tool-panel">
         <div class="tool-row">
           <span class="tool-label">全文过滤</span>
-          <input id="filterInput" type="search" placeholder="当前会话/日期内的关键字" autocomplete="off">
-          <input id="rangeStart" type="date" title="起始日期（可选，留空仅搜所选日期）">
+          <input id="filterInput" type="search" aria-label="全文过滤关键字" placeholder="当前会话/日期内的关键字" autocomplete="off">
+          <input id="rangeStart" type="date" aria-label="起始日期" title="起始日期（可选，留空仅搜所选日期）">
           <span class="muted">至</span>
-          <input id="rangeEnd" type="date" title="结束日期（可选，范围最多 31 天）">
+          <input id="rangeEnd" type="date" aria-label="结束日期" title="结束日期（可选，范围最多 31 天）">
           <button class="btn primary" id="filterBtn" type="button">过滤</button>
           <button class="btn ghost" id="clearFilterBtn" type="button">清除</button>
         </div>
         <div class="tool-row">
           <span class="tool-label">按 message_id 查找</span>
-          <input id="findInput" type="search" placeholder="完整 message_id 或子串" autocomplete="off">
-          <select id="findMode" title="匹配方式">
+          <input id="findInput" type="search" aria-label="按 message_id 查找" placeholder="完整 message_id 或子串" autocomplete="off">
+          <select id="findMode" aria-label="匹配方式" title="匹配方式">
             <option value="auto">自动（精确优先）</option>
             <option value="exact">精确</option>
             <option value="fuzzy">模糊</option>
           </select>
-          <select id="findScope" title="查找范围">
+          <select id="findScope" aria-label="查找范围" title="查找范围">
             <option value="all">所有会话</option>
           </select>
           <button class="btn ghost" id="findBtn" type="button">查找</button>
@@ -79,8 +81,8 @@
         <div class="find-results" id="findResults" hidden></div>
       </section>
 
-      <div class="list-info" id="listInfo"></div>
-      <div class="message-list" id="messageList">
+      <div class="list-info" id="listInfo" aria-live="polite"></div>
+      <div class="message-list" id="messageList" aria-label="消息列表">
         <p class="empty">从左侧选择一个会话查看消息。</p>
       </div>
       <div class="pager" id="pager"></div>
@@ -89,14 +91,14 @@
 </div>
 
 <div class="modal-backdrop" id="modal" hidden>
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" tabindex="-1">
     <h3 id="modalTitle"></h3>
     <div class="modal-body" id="modalBody"></div>
     <div class="modal-actions" id="modalActions"></div>
   </div>
 </div>
 
-<div class="toast" id="toast" hidden></div>
+<div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
 
 <script type="module" src="./app.js"></script>
 </body>

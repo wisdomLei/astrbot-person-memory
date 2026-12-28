@@ -111,6 +111,65 @@ def test_state_store_bootstrap_and_persistence(tmp_path):
         state.set_enabled("legacy:old", True)
 
 
+def test_state_bootstrap_only_runs_on_first_init(tmp_path):
+    path = tmp_path / "state.json"
+    state = StateStore(path, {"b@chatroom": False})
+    assert state.bootstrap(["a@chatroom"]) == 1
+
+    # 状态文件已存在：新出现的 scope 不再自动启用（保持 opt-in）。
+    restarted = StateStore(path, {"b@chatroom": False})
+    assert restarted.initialized is True
+    assert restarted.bootstrap(["a@chatroom", "new@chatroom"]) == 0
+    assert restarted.is_enabled("new@chatroom") is False
+    assert restarted.is_enabled("a@chatroom") is True
+
+
+def test_state_config_override_is_default_and_admin_can_override(tmp_path):
+    path = tmp_path / "state.json"
+    state = StateStore(path, {"b@chatroom": False, "d@chatroom": True})
+    # 配置默认值：未写入 state 的 scope 按配置生效。
+    assert state.is_enabled("b@chatroom") is False
+    assert state.is_enabled("d@chatroom") is True
+    assert state.enabled_scopes() == ["d@chatroom"]
+
+    # 管理页写入后以 state 为准（覆盖配置默认值）。
+    state.set_enabled("d@chatroom", False, source="admin")
+    state.set_enabled("b@chatroom", True, source="admin")
+    assert state.is_enabled("d@chatroom") is False
+    assert state.is_enabled("b@chatroom") is True
+
+    reloaded = StateStore(path, {"b@chatroom": False, "d@chatroom": True})
+    assert reloaded.is_enabled("d@chatroom") is False
+    assert reloaded.is_enabled("b@chatroom") is True
+
+
+def test_state_migrates_legacy_kv_scopes_once(tmp_path):
+    path = tmp_path / "state.json"
+    state = StateStore(path)
+    assert state.legacy_kv_migrated is False
+    assert state.migrate_legacy_scopes(["a@chatroom", "b@chatroom"]) == 2
+    assert state.is_enabled("a@chatroom") is True
+    assert state.legacy_kv_migrated is True
+
+    # 迁移不覆盖已有记录；管理员关掉后不会因旧 KV 再次复活。
+    state.set_enabled("a@chatroom", False)
+    assert state.migrate_legacy_scopes(["a@chatroom", "c@chatroom"]) == 0
+    reloaded = StateStore(path)
+    assert reloaded.legacy_kv_migrated is True
+    assert reloaded.is_enabled("a@chatroom") is False
+    assert reloaded.is_enabled("c@chatroom") is False
+
+
+def test_state_migrate_does_not_override_existing_or_config(tmp_path):
+    path = tmp_path / "state.json"
+    state = StateStore(path, {"b@chatroom": False})
+    state.bootstrap(["a@chatroom"])
+    assert state.migrate_legacy_scopes(["a@chatroom", "b@chatroom", "c@chatroom"]) == 1
+    assert state.is_enabled("a@chatroom") is True
+    assert state.is_enabled("b@chatroom") is False
+    assert state.is_enabled("c@chatroom") is True
+
+
 class FakeRunner:
     def __init__(self):
         self.days: list[date] = []

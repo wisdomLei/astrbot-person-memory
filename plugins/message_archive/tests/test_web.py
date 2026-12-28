@@ -10,6 +10,7 @@ from archive_test_helpers import load_plugin_main, requires_astrbot
 import asyncio
 import base64
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -197,6 +198,62 @@ def test_overview_sessions_and_days(archive):
     assert days["truncated"] is False
 
 
+def test_legacy_emoji_attachment_ignored_in_display_and_counts(archive):
+    data_dir, messages, store, settings = archive
+    store.append(
+        SCOPE_A,
+        make_record(
+            SCOPE_A,
+            message_id="mid-emoji",
+            text="性压抑人群[表情]",
+            day=DAY,
+            group_name="合成测试群",
+            types=["text", "emoji"],
+            attachments=[
+                {"kind": "emoji", "path": "", "file": "", "name": "", "size": 0, "id": 14}
+            ],
+        ),
+    )
+    store.append(
+        SCOPE_A,
+        make_record(
+            SCOPE_A,
+            message_id="mid-img-emoji",
+            text="图[图片][表情]",
+            day=DAY,
+            types=["text", "image", "emoji"],
+            attachments=[
+                {"kind": "image", "path": "", "file": "", "name": "", "size": 0},
+                {"kind": "emoji", "path": "", "file": "", "name": "", "size": 0, "id": 7},
+            ],
+        ),
+    )
+
+    overview = web.archive_overview(data_dir, settings=settings)
+    # 旧记录里的 emoji 伪附件不计入附件数/含附件消息数。
+    assert overview["counts"]["attachments"] == 1
+    assert overview["counts"]["with_attachments"] == 1
+
+    rows = {row["id"]: row for row in web.list_sessions(data_dir)["sessions"]}
+    assert rows[SCOPE_A]["attachment_count"] == 1
+
+    day_rows = {row["day"]: row for row in web.day_summaries(data_dir, SCOPE_A)["days"]}
+    assert day_rows[DAY]["counts"]["attachments"] == 1
+    assert day_rows[DAY]["counts"]["with_attachments"] == 1
+
+    # 展示层：纯 emoji 旧记录不再渲染「附件 1」；混合记录只展示真实图片。
+    by_id = {item["message_id"]: item for item in store.read_day(SCOPE_A, DAY)}
+    emoji_public = web._public_record(
+        data_dir, by_id["mid-emoji"], ref=0, scope=SCOPE_A, day=DAY
+    )
+    assert emoji_public["attachments"] == []
+    mixed_public = web._public_record(
+        data_dir, by_id["mid-img-emoji"], ref=1, scope=SCOPE_A, day=DAY
+    )
+    assert len(mixed_public["attachments"]) == 1
+    assert mixed_public["attachments"][0]["kind"] == "image"
+
+
 def test_sessions_prefer_latest_record_name_then_scope_names(archive):
     data_dir, messages, store, settings = archive
     store.append(
@@ -368,6 +425,42 @@ def test_messages_pagination_and_empty_day(archive):
         web.list_messages(data_dir, scope=SCOPE_A, day="../../etc/passwd")
     with pytest.raises(web.WebError):
         web.list_messages(data_dir, scope="bad\x00scope", day=DAY)
+
+
+def test_list_messages_builds_public_record_only_for_current_page(archive, monkeypatch):
+    data_dir, _, store, _ = archive
+    for index in range(5):
+        store.append(
+            SCOPE_A,
+            make_record(
+                SCOPE_A,
+                message_id=f"mid-{index}",
+                text=f"第 {index} 条消息",
+                ts=1764583200.0 + index,
+            ),
+        )
+    built = []
+    real = web._public_record
+
+    def spy(*args, **kwargs):
+        built.append(args[2] if len(args) > 2 else kwargs.get("ref"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(web, "_public_record", spy)
+
+    day_page = web.list_messages(
+        data_dir, scope=SCOPE_A, day=DAY, limit=2, offset=1
+    )
+    assert [row["ref"] for row in day_page["records"]] == [3, 2]
+    assert built == [3, 2]
+
+    built.clear()
+    q_page = web.list_messages(
+        data_dir, scope=SCOPE_A, day=DAY, q="第", limit=2, offset=1
+    )
+    assert q_page["total"] == 5
+    assert [row["ref"] for row in q_page["records"]] == [3, 2]
+    assert built == [3, 2]
 
 
 def test_messages_keyword_filter_and_truncation(archive, monkeypatch):
@@ -751,6 +844,7 @@ def test_web_api_auth_and_handlers(archive):
             api.api_attachment,
             api.api_download,
             api.api_export,
+            api.api_refresh_names,
         ):
             response = asyncio.run(handler())
             assert response.status_code == 401
@@ -839,6 +933,69 @@ def test_web_api_auth_and_handlers(archive):
         restore_request()
 
 
+@pytest.mark.skipif(web.json_response is None, reason="需要 AstrBot Web API 模块")
+def test_web_api_refresh_names(archive):
+    data_dir, _, _, settings = archive
+    plugin = FakePlugin(settings, admin="admin")
+    calls = []
+
+    async def fake_refresh(scopes=None, *, only_missing=True):
+        calls.append((scopes, only_missing))
+        return {
+            "ok": True,
+            "scanned": 2,
+            "updated": 1,
+            "skipped": 1,
+            "failed": 0,
+            "scopes": [],
+        }
+
+    plugin.refresh_group_names = fake_refresh
+    api = web.ArchiveWebAPI(plugin)
+
+    # 普通登录用户：403，不调用刷新
+    monkeypatch_request(FakeRequest(username="viewer", query={}))
+    try:
+        denied = asyncio.run(api.api_refresh_names())
+        assert denied.status_code == 403
+    finally:
+        restore_request()
+    assert calls == []
+
+    # 管理员：默认只补缺失（only_missing=True）
+    monkeypatch_request(FakeRequest(username="admin", query={}))
+    try:
+        ok = asyncio.run(api.api_refresh_names())
+        assert ok.status_code == 200
+        body = parse_body(ok)
+        assert body["updated"] == 1
+        assert body["isAdmin"] is True
+    finally:
+        restore_request()
+    assert calls[-1] == (None, True)
+
+    # 指定 scope + all=1：只处理该会话且刷新全部（only_missing=False）
+    monkeypatch_request(
+        FakeRequest(username="admin", query={"scope": SCOPE_A, "all": "1"})
+    )
+    try:
+        scoped = asyncio.run(api.api_refresh_names())
+        assert scoped.status_code == 200
+    finally:
+        restore_request()
+    assert calls[-1] == ([SCOPE_A], False)
+
+    # 插件没有 refresh_group_names → 501，不泄露内部异常
+    plain = FakePlugin(settings, admin="admin")
+    api2 = web.ArchiveWebAPI(plain)
+    monkeypatch_request(FakeRequest(username="admin", query={}))
+    try:
+        missing = asyncio.run(api2.api_refresh_names())
+        assert missing.status_code == 501
+    finally:
+        restore_request()
+
+
 def test_register_web_apis_routes():
     routes = []
 
@@ -860,8 +1017,17 @@ def test_register_web_apis_routes():
         "/message_archive/attachment",
         "/message_archive/download",
         "/message_archive/export",
+        "/message_archive/refresh_names",
+        "/message_archive/backfill_remote",
     }
-    assert all(methods == ["GET"] for _, _, methods, _ in routes)
+    methods_by_route = {route: methods for route, _, methods, _ in routes}
+    assert methods_by_route["/message_archive/refresh_names"] == ["POST"]
+    assert methods_by_route["/message_archive/backfill_remote"] == ["POST"]
+    assert all(
+        methods == ["GET"]
+        for route, methods in methods_by_route.items()
+        if route not in ("/message_archive/refresh_names", "/message_archive/backfill_remote")
+    )
 
     # 没有 register_web_api 的宿主不会导致初始化失败
     class NoWebContext:
@@ -892,3 +1058,102 @@ def test_plugin_initializes_with_web_registration(archive, monkeypatch):
     assert plugin.settings.messages_dir == messages
     assert "/message_archive/stats" in routes
     assert "/message_archive/export" in routes
+
+
+def test_legacy_extra_and_neutral_event_fields_are_generic(archive):
+    data_dir, _, store, _ = archive
+    store.append(
+        SCOPE_A,
+        make_record(
+            SCOPE_A,
+            message_id="legacy-1",
+            text="旧记录",
+            extra={
+                "golem_event": {
+                    "kind": "recall",
+                    "target_message_id": "legacy-target",
+                    "text": "旧事件附加信息",
+                }
+            },
+        ),
+    )
+    store.append(
+        SCOPE_A,
+        make_record(
+            SCOPE_A,
+            message_id="neutral-1",
+            text="[撤回] 撤回了一条消息",
+            types=["recall"],
+            archive_event={
+                "kind": "recall",
+                "target_message_id": "neutral-target",
+                "operator_name": "操作者",
+            },
+            raw_event={"notice": "recall", "token": "synthetic-raw-value"},
+        ),
+    )
+
+    listing = web.list_messages(data_dir, scope=SCOPE_A, day=DAY, limit=10)
+    records = {item["message_id"]: item for item in listing["records"]}
+    legacy = records["legacy-1"]
+    assert legacy["extra"]["golem_event"]["target_message_id"] == "legacy-target"
+    assert legacy["archive_event"] is None
+    assert legacy["raw_event"] is None
+    neutral = records["neutral-1"]
+    assert neutral["archive_event"]["kind"] == "recall"
+    assert neutral["archive_event"]["operator_name"] == "操作者"
+    assert neutral["raw_event"]["token"] == "synthetic-raw-value"
+
+    # 旧 extra 字段与 archive_event 文本均可被通用关键词搜索命中。
+    for needle, expected_id in (
+        ("legacy-target", "legacy-1"),
+        ("neutral-target", "neutral-1"),
+        ("操作者", "neutral-1"),
+    ):
+        found = web.list_messages(
+            data_dir, scope=SCOPE_A, day=DAY, q=needle, limit=10
+        )
+        assert [item["message_id"] for item in found["records"]] == [expected_id]
+
+    found_global = web.find_messages(data_dir, q="legacy-1")
+    assert found_global["hits"]
+    assert found_global["hits"][0]["record"]["message_id"] == "legacy-1"
+
+
+@pytest.mark.skipif(web.json_response is None, reason="需要 AstrBot Web API 模块")
+def test_web_api_scans_run_off_event_loop(archive, monkeypatch):
+    data_dir, _, store, settings = archive
+    store.append(
+        SCOPE_A,
+        make_record(SCOPE_A, message_id="mid-thread", text="线程测试", day=DAY),
+    )
+    plugin = FakePlugin(settings, admin="admin")
+    api = web.ArchiveWebAPI(plugin)
+    main_ident = threading.get_ident()
+    seen = {}
+    real_overview = web.archive_overview
+
+    def spy_overview(*args, **kwargs):
+        seen["overview"] = threading.get_ident()
+        return real_overview(*args, **kwargs)
+
+    real_list = web.list_messages
+
+    def spy_list(*args, **kwargs):
+        seen["list"] = threading.get_ident()
+        return real_list(*args, **kwargs)
+
+    monkeypatch.setattr(web, "archive_overview", spy_overview)
+    monkeypatch.setattr(web, "list_messages", spy_list)
+    monkeypatch_request(
+        FakeRequest(username="admin", query={"scope": SCOPE_A, "day": DAY})
+    )
+    try:
+        stats = asyncio.run(api.api_stats())
+        assert stats.status_code == 200
+        messages = asyncio.run(api.api_messages())
+        assert messages.status_code == 200
+    finally:
+        restore_request()
+    assert seen["overview"] != main_ident
+    assert seen["list"] != main_ident

@@ -3,7 +3,7 @@
 默认永久保留（``retention_days=0``）；开启后由管理员命令或 CLI 执行，
 默认 dry-run，只有显式 ``dry_run=False`` / ``--apply`` 才删除文件。
 删除范围仅限归档自身数据目录下的 ``messages/`` 与 ``media/``，不触碰
-``forward_records/`` 或任何目录外路径。
+归档根目录之外的任意目录或路径（未知子目录只读忽略）。
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .store import decode_scope
+from .stats_cache import get_stats_cache
 
 _DAY_FILE = re.compile(r"^\d{4}-\d{2}-\d{2}\.jsonl$")
 
@@ -213,11 +214,21 @@ def prune_archive(
         return report
 
     # 3) 真正删除：只删除上面筛选过且位于归档自身目录内的文件。
+    removed_days: list[tuple[str, str]] = []
     for path, _size in target_files:
         try:
             if path.is_file() and _is_inside(messages_root, path):
                 path.unlink()
+                scope = decode_scope(path.parent.name)
+                if scope is not None:
+                    removed_days.append((scope, path.stem))
         except OSError:
+            pass
+    # 删除后同步清理对应的统计缓存项（失败不影响清理结果）。
+    if removed_days:
+        try:
+            get_stats_cache(messages_root).remove_entries(removed_days)
+        except Exception:  # noqa: BLE001 - 缓存清理失败不阻断保留策略
             pass
     # 清理因删除而变空的 scope 目录（只删除空目录且必须是合法 scope）。
     if messages_root.is_dir():

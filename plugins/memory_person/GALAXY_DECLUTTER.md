@@ -220,3 +220,15 @@
     不重排坐标；初始相机按全部节点包围盒自适应缩放并居中，可继续平移缩放。
   - 3D 视图布局与交互行为不变；`linkVisibleFor` / `isBaseBlocked` / `timelineVisibility`
     语义未改。
+---
+
+# 预览写操作持久化（草稿覆盖层）
+
+针对「未做项与剩余风险」中“预览服务的编辑/归档/删除只改内存数据，重启服务后合成数据会恢复”的问题：
+
+- **隔离存储**：新增 `memory/preview_overlay.py` 的 `PreviewOverlayStore`，把预览写操作（`edit` / `archive` / `delete` / `merge` / `review` / `link` / `scope` 启停 / 合成模式新增会话）记录为独立的 JSON 覆盖层 `preview_overlay.json`，只写自己的目录，从不调用 `MemoryStore` 写方法，也不写入快照目录或正式记忆库。覆盖层带 `version`、`updatedAt`、`source`（合成 / 快照路径），跨来源（不同数据源）自动忽略，避免互相污染。
+- **原子写 + 损坏降级**：沿用插件 `state.py` 风格，先写同目录临时文件再 `os.replace`；文件缺失返回空态，JSON 损坏 / 结构非法时 `logging.warning` 告警并回退空态，不抛异常、不影响服务启动。
+- **TTL 清理**：每条记录带 `updated_at`，默认 7 天（`DEFAULT_OVERLAY_TTL_SECONDS = 604800`）过期，在加载和每次保存时清理；`--overlay-ttl-hours`（`<=0` 不过期）或 `PreviewOverlayStore(ttl_seconds=...)` 可配置。
+- **默认行为**：`tools/preview_galaxy.py` 默认开启持久化。`--state-dir` 指定目录，或环境变量 `MEMORY_PERSON_PREVIEW_STATE`；未指定时：快照 / 数据目录模式下放到 `<插件数据目录>/preview_state`（落在正式库内时退到 `store_root` 同级），合成模式放到 `~/.astrbot/memory_person_preview`。`--no-persist` 退回纯内存模式。`PreviewState` / `create_server` 的 API 仅在显式传入 `state_dir` 时启用持久化，保持既有测试与只读语义不变。
+- **可观测**：`/api/preview/health` 与 `/api/preview/options` 增加 `overlay` 摘要（路径、版本、条目数、TTL、是否损坏），启动日志打印覆盖层路径。
+- **测试**：新增 `tests/test_preview_persist.py`（7 项）：写入后重载仍在、scope 开关/新建会话持久化、损坏文件降级、TTL 清理、来源不匹配忽略、与正式记忆库/快照隔离（快照目录指纹与磁盘 markdown 不变）、默认不落盘。`plugins/memory_person/tests` 全量 **203 passed**（原 196 + 新增 7）。

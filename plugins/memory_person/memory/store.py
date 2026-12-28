@@ -16,15 +16,25 @@ scope）。目录名用 hex 编码，因此任意群号/会话 ID 都是路径�
 
 from __future__ import annotations
 
+import copy
+import functools
 import json
+import logging
 import os
 import tempfile
+import threading
 from datetime import datetime
 from pathlib import Path
 
 from .frontmatter import FrontmatterError, decode_entry, encode_entry
 from .ids import new_id
 from .index import ScopeIndex
+from .scope import (
+    SCOPE_MODE_CANONICAL,
+    SCOPE_MODE_UMO,
+    canonical_scope_key,
+    scope_equivalent,
+)
 from .model import (
     KIND_ENTITY,
     KIND_POINT,
@@ -55,6 +65,25 @@ from .model import (
 )
 
 REVISION_STAMP = "%Y%m%dT%H%M%S"
+
+logger = logging.getLogger("memory_person.store")
+
+# 同一进程里可能有多个 MemoryStore 指向同一个根目录（测试、管理页与摘要可能
+# 各建一个实例）：版本号按解析后的根目录共享，任一份写入都会让所有实例的
+# 缓存失效。
+_ROOT_VERSIONS: dict[str, dict[str, int]] = {}
+_ROOT_VERSIONS_LOCK = threading.Lock()
+
+
+def _synchronized(method):
+    """让实例方法在 store 自己的 RLock 下执行（可重入，支持方法间相互调用）。"""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 class StoreError(RuntimeError):
@@ -120,18 +149,46 @@ class MemoryStore:
 
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root)
-        self._versions: dict[str, int] = {}
+        self._lock = threading.RLock()
+        try:
+            root_key = str(self.root.resolve())
+        except OSError:
+            root_key = str(self.root.absolute())
+        with _ROOT_VERSIONS_LOCK:
+            self._versions: dict[str, int] = _ROOT_VERSIONS.setdefault(root_key, {})
+        # 按 version 失效的条目快照与 ScopeIndex（lookup 只读快照，不建倒排）。
+        self._entries_cache: dict[str, tuple[int, list[Entry]]] = {}
+        self._index_cache: dict[str, tuple[int, ScopeIndex]] = {}
 
     # ---------- scope ----------
 
+    @_synchronized
     def scope_path(self, scope: str) -> Path:
         return self.root / encode_scope(scope)
 
-    def scope_exists(self, scope: str) -> bool:
-        if not scope.strip():
-            return False
-        return self.scope_path(scope).is_dir()
+    @_synchronized
+    def equivalent_scopes(self, scope: str) -> list[str]:
+        """返回与 ``scope`` 等价的已存在目录（精确 scope 优先，其余按名字排序）。"""
+        scope = (scope or "").strip()
+        if not scope:
+            return []
+        result: list[str] = []
+        if self.scope_path(scope).is_dir():
+            result.append(scope)
+        for candidate in self.scopes():
+            if candidate == scope:
+                continue
+            if scope_equivalent(candidate, scope):
+                result.append(candidate)
+        return result
 
+    @_synchronized
+    def scope_exists(self, scope: str) -> bool:
+        if not (scope or "").strip():
+            return False
+        return bool(self.equivalent_scopes(scope))
+
+    @_synchronized
     def scopes(self) -> list[str]:
         if not self.root.is_dir():
             return []
@@ -144,14 +201,142 @@ class MemoryStore:
                 result.append(decoded)
         return result
 
+    @_synchronized
+    def logical_scopes(self, scope_mode: str = SCOPE_MODE_CANONICAL) -> list[str]:
+        """按 ``scope_mode`` 归并后的逻辑 scope 列表（不读写别名目录）。"""
+        raw = self.scopes()
+        if scope_mode == SCOPE_MODE_UMO:
+            return raw
+        keys = {canonical_scope_key(scope) for scope in raw}
+        return sorted(key for key in keys if key)
+
+    @_synchronized
+    def migrate_scope(self, scope: str) -> dict:
+        """幂等把等价旧 scope 的条目/修订/天标记复制到 ``scope``。
+
+        保留旧目录不删除，目标已存在的条目/修订/标记一律跳过（新数据优先）；
+        重复执行不会产生重复文件或覆盖新数据。
+        """
+        scope = (scope or "").strip()
+        if not scope:
+            raise StoreError("memory scope is empty")
+        aliases = [item for item in self.equivalent_scopes(scope) if item != scope]
+        copied = skipped = revisions = extract = 0
+        for alias in aliases:
+            alias_dir = self.scope_path(alias)
+            if not alias_dir.is_dir():
+                continue
+            for sub, kind in (("entities", KIND_ENTITY), ("points", KIND_POINT)):
+                directory = alias_dir / sub
+                if not directory.is_dir():
+                    continue
+                for path in sorted(directory.rglob("*.md")):
+                    if not path.is_file():
+                        continue
+                    entry = self._read_file(path, alias)
+                    if entry is None or entry.kind != kind:
+                        continue
+                    target_path = self._entry_path(scope, entry)
+                    if target_path.exists():
+                        skipped += 1
+                        continue
+                    entry.scope = scope
+                    entry.path = str(target_path)
+                    _atomic_write(target_path, encode_entry(entry))
+                    copied += 1
+            revision_dir = alias_dir / "revisions"
+            if revision_dir.is_dir():
+                for path in sorted(revision_dir.iterdir()):
+                    if not path.is_file() or not path.name.endswith(".md"):
+                        continue
+                    target_path = self.scope_path(scope) / "revisions" / path.name
+                    if target_path.exists():
+                        continue
+                    try:
+                        revision_entry = decode_entry(path.read_bytes(), strict=False)
+                    except (FrontmatterError, OSError):
+                        continue
+                    revision_entry.scope = scope
+                    _atomic_write(target_path, encode_entry(revision_entry))
+                    revisions += 1
+            extract_dir = alias_dir / "extract"
+            if extract_dir.is_dir():
+                for path in sorted(extract_dir.iterdir()):
+                    if not path.is_file():
+                        continue
+                    target_path = self.scope_path(scope) / "extract" / path.name
+                    if target_path.exists():
+                        continue
+                    _atomic_write(target_path, path.read_bytes())
+                    extract += 1
+        if copied or revisions or extract:
+            self._bump(scope)
+        return {
+            "scope": scope,
+            "aliases": aliases,
+            "copied": copied,
+            "skipped": skipped,
+            "revisions": revisions,
+            "extract": extract,
+        }
+
+    @_synchronized
+    def migrate_all_aliases(self) -> dict:
+        """启动时把所有旧 UMO scope 幂等迁移到稳定逻辑键。"""
+        targets: set[str] = set()
+        for scope in self.scopes():
+            key = canonical_scope_key(scope)
+            if key and key != scope:
+                targets.add(key)
+        reports: list[dict] = []
+        totals = {"copied": 0, "skipped": 0, "revisions": 0, "extract": 0}
+        for target in sorted(targets):
+            report = self.migrate_scope(target)
+            reports.append(report)
+            for field in totals:
+                totals[field] += report[field]
+        return {"scopes": len(reports), "reports": reports, **totals}
+
+    @_synchronized
     def version(self, scope: str) -> int:
         """每次本进程写入都会 +1，供检索快照失效。"""
-        return self._versions.get(scope.strip(), 0)
+        scope = (scope or "").strip()
+        if not scope:
+            return 0
+        with _ROOT_VERSIONS_LOCK:
+            if scope not in self._versions:
+                self._versions[scope] = 0
+            return self._versions[scope]
 
+    @_synchronized
     def _bump(self, scope: str) -> None:
-        scope = scope.strip()
-        if scope:
+        scope = (scope or "").strip()
+        if not scope:
+            return
+        with _ROOT_VERSIONS_LOCK:
             self._versions[scope] = self._versions.get(scope, 0) + 1
+            for key in list(self._versions):
+                if key == scope:
+                    continue
+                if scope_equivalent(key, scope):
+                    self._versions[key] = self._versions[key] + 1
+        for cache in (self._entries_cache, self._index_cache):
+            for key in list(cache):
+                if key == scope or scope_equivalent(key, scope):
+                    cache.pop(key, None)
+
+    @_synchronized
+    def invalidate(self, scope: str | None = None) -> None:
+        """清空条目/索引缓存（不改变版本号），供外部文件变更后强制重读。"""
+        if scope is None:
+            self._entries_cache.clear()
+            self._index_cache.clear()
+            return
+        scope = (scope or "").strip()
+        for cache in (self._entries_cache, self._index_cache):
+            for key in list(cache):
+                if key == scope or scope_equivalent(key, scope):
+                    cache.pop(key, None)
 
     # ---------- 读 ----------
 
@@ -184,19 +369,71 @@ class MemoryStore:
             result.append(entry)
         return result
 
-    def list_entries(self, scope: str, include_archived: bool = False) -> list[Entry]:
-        """读取一个 scope 的 entities + points；默认不返回归档条目。"""
-        if not scope.strip():
+    def _load_entries(self, scope: str) -> list[Entry]:
+        """从磁盘读取一个逻辑 scope 的全部条目（含归档），按更新时间排序。"""
+        scope = (scope or "").strip()
+        if not scope:
             return []
-        scope_path = self.scope_path(scope)
-        if not scope_path.is_dir():
+        actual_scopes = self.equivalent_scopes(scope)
+        if not actual_scopes:
             return []
-        entries = self._walk(scope_path / "entities", KIND_ENTITY, scope)
-        entries.extend(self._walk(scope_path / "points", KIND_POINT, scope))
-        if not include_archived:
-            entries = [entry for entry in entries if not entry.archived]
+        merged: dict[str, tuple[int, Entry]] = {}
+        for actual in actual_scopes:
+            priority = 0 if actual == scope else 1
+            scope_path = self.scope_path(actual)
+            for sub, expected_kind in (
+                ("entities", KIND_ENTITY),
+                ("points", KIND_POINT),
+            ):
+                directory = scope_path / sub
+                if not directory.is_dir():
+                    continue
+                for path in sorted(directory.rglob("*.md")):
+                    if not path.is_file():
+                        continue
+                    entry = self._read_file(path, actual)
+                    if entry is None or entry.kind != expected_kind:
+                        continue
+                    entry.scope = scope
+                    previous = merged.get(entry.id)
+                    if previous is None:
+                        merged[entry.id] = (priority, entry)
+                        continue
+                    previous_priority, previous_entry = previous
+                    if priority < previous_priority or (
+                        priority == previous_priority
+                        and self._sort_key(entry) < self._sort_key(previous_entry)
+                    ):
+                        merged[entry.id] = (priority, entry)
+        entries = [entry for _, entry in merged.values()]
         entries.sort(key=self._sort_key)
         return entries
+
+    def _cached_entries(self, scope: str) -> list[Entry]:
+        """按 version 失效的条目快照（调用方需持有 self._lock）。"""
+        scope = (scope or "").strip()
+        if not scope:
+            return []
+        version = self.version(scope)
+        cached = self._entries_cache.get(scope)
+        if cached is not None and cached[0] == version:
+            return cached[1]
+        entries = self._load_entries(scope)
+        if self.version(scope) == version:
+            self._entries_cache[scope] = (version, entries)
+        return entries
+
+    @_synchronized
+    def list_entries(self, scope: str, include_archived: bool = False) -> list[Entry]:
+        """读取一个逻辑 scope 的 entities + points（合并等价旧 scope）。
+
+        精确目录优先；同 ID 在多个等价目录里同时存在时保留新数据，其余旧目录
+        只作为回退读取来源。返回的 ``entry.scope`` 统一改写为请求的 scope。
+        """
+        entries = self._cached_entries(scope)
+        if include_archived:
+            return list(entries)
+        return [entry for entry in entries if not entry.archived]
 
     @staticmethod
     def _sort_key(entry: Entry) -> tuple[float, str]:
@@ -204,13 +441,15 @@ class MemoryStore:
         stamp = updated.timestamp() if updated else 0.0
         return (-stamp, entry.id)
 
+    @_synchronized
     def get_entry(self, scope: str, entry_id: str) -> Entry | None:
         wanted = sanitize_id(entry_id)
         if not wanted:
             return None
-        for entry in self.list_entries(scope, include_archived=True):
+        for entry in self._cached_entries(scope):
             if entry.id == wanted:
-                return entry
+                # 返回副本：调用方修改条目后再写回，不会污染共享缓存。
+                return copy.deepcopy(entry)
         return None
 
     # ---------- 写 ----------
@@ -223,6 +462,27 @@ class MemoryStore:
         day = point_id_day(entry.id) or at.astimezone(UTC).strftime("%Y%m%d")
         return scope_path / "points" / day / f"{entry.id}.md"
 
+    def _find_entry_path(self, scope: str, entry_id: str, kind: str) -> Path | None:
+        """在等价旧 scope 目录里找同 ID 条目文件（用于写前保存旧版本）。"""
+        wanted = sanitize_id(entry_id)
+        if not wanted:
+            return None
+        for actual in self.equivalent_scopes(scope):
+            scope_path = self.scope_path(actual)
+            if kind == KIND_ENTITY:
+                candidate = scope_path / "entities" / f"{wanted}.md"
+                if candidate.is_file():
+                    return candidate
+                continue
+            points = scope_path / "points"
+            if not points.is_dir():
+                continue
+            for path in points.rglob(f"{wanted}.md"):
+                if path.is_file():
+                    return path
+        return None
+
+    @_synchronized
     def write_entry(
         self,
         scope: str,
@@ -252,11 +512,20 @@ class MemoryStore:
         if touch_updated or entry.updated_at is None:
             entry.updated_at = now
         path = self._entry_path(scope, entry)
-        if keep_revision and path.exists():
-            try:
-                self._save_revision(scope, entry, path.read_bytes())
-            except OSError:
-                pass
+        if keep_revision:
+            previous_path = (
+                path if path.exists() else self._find_entry_path(scope, entry.id, entry.kind)
+            )
+            if previous_path is not None:
+                try:
+                    self._save_revision(scope, entry, previous_path.read_bytes())
+                except OSError as exc:
+                    logger.warning(
+                        "memory_person: 保存条目修订失败 scope=%s id=%s error=%s",
+                        scope,
+                        entry.id,
+                        exc,
+                    )
         _atomic_write(path, encode_entry(entry))
         entry.path = str(path)
         self._bump(scope)
@@ -264,6 +533,7 @@ class MemoryStore:
             self._append_log(scope, entry)
         return entry
 
+    @_synchronized
     def import_entry(self, scope: str, entry: Entry) -> Entry:
         """批量导入：字段原样保留，不写 revision、不追加 log。"""
         scope = scope.strip()
@@ -285,6 +555,7 @@ class MemoryStore:
         self._bump(scope)
         return entry
 
+    @_synchronized
     def import_revision(self, scope: str, entry: Entry, revision_at: datetime) -> Path:
         """写入一条历史快照，文件名时间戳保留原始 revisionAt。"""
         scope = scope.strip()
@@ -337,8 +608,10 @@ class MemoryStore:
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("a", encoding="utf-8") as file:
                 file.write(json.dumps(record, ensure_ascii=False) + "\n")
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning(
+                "memory_person: 追加写入日志失败 scope=%s error=%s", scope, exc
+            )
 
     def _append_review_log(
         self,
@@ -364,11 +637,17 @@ class MemoryStore:
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("a", encoding="utf-8") as file:
                 file.write(json.dumps(record, ensure_ascii=False) + "\n")
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning(
+                "memory_person: 追加复核日志失败 scope=%s id=%s error=%s",
+                scope,
+                entry.id,
+                exc,
+            )
 
     # ---------- 写入链路 ----------
 
+    @_synchronized
     def write_memory(self, scope: str, data: WriteInput, keep_revision: bool = True) -> Entry:
         """写入一条实体或记忆点（覆盖前保存 revision）。
 
@@ -475,10 +754,12 @@ class MemoryStore:
             return 0
         return sum(1 for path in directory.glob("*.md") if path.is_file())
 
+    @_synchronized
     def open(self, scope: str, entry_id: str) -> Entry | None:
         """按 ID 读取（含归档/墓碑）。"""
         return self.get_entry(scope, entry_id)
 
+    @_synchronized
     def archives(self, scope: str) -> list[Entry]:
         """所有活跃实体档案，最新更新优先。"""
         return [
@@ -487,15 +768,34 @@ class MemoryStore:
             if entry.kind == KIND_ENTITY and not entry.merged_into
         ]
 
-    def _scope_index(self, scope: str) -> ScopeIndex:
-        return ScopeIndex(self.list_entries(scope, include_archived=True))
+    @_synchronized
+    def scope_index(self, scope: str) -> ScopeIndex:
+        """按 version 缓存的 ScopeIndex；lookup 路径不构建 bigram 倒排。"""
+        scope = (scope or "").strip()
+        if not scope:
+            return ScopeIndex([])
+        with self._lock:
+            version = self.version(scope)
+            cached = self._index_cache.get(scope)
+            if cached is not None and cached[0] == version:
+                return cached[1]
+            index = ScopeIndex(self._cached_entries(scope))
+            if self.version(scope) == version:
+                self._index_cache[scope] = (version, index)
+            return index
 
+    def _scope_index(self, scope: str) -> ScopeIndex:
+        return self.scope_index(scope)
+
+    @_synchronized
     def lookup_entity(self, scope: str, keys: list[str]) -> str | None:
         return self._scope_index(scope).lookup_key(keys)
 
+    @_synchronized
     def lookup_name(self, scope: str, entry_type: str, name: str) -> str | None:
         return self._scope_index(scope).lookup_name(entry_type, name)
 
+    @_synchronized
     def candidates(
         self,
         scope: str,
@@ -509,6 +809,7 @@ class MemoryStore:
             entry_type, name, keys, terms, limit
         )
 
+    @_synchronized
     def merge(self, scope: str, from_id: str, into_id: str, reason: str = "") -> None:
         """把 ``from_id`` 折进 ``into_id``，保留墓碑并重指向引用。
 
@@ -562,6 +863,7 @@ class MemoryStore:
                         changed = True
                     relations.append(relation)
                 if changed:
+                    entry = copy.deepcopy(entry)
                     entry.relations = merge_relations([], relations)
                     entry.updated_at = now
                     self.write_entry(scope, entry, keep_revision=True)
@@ -571,6 +873,7 @@ class MemoryStore:
             replaced = _replace_id(entry.entity_ids, from_id, into_id)
             if replaced == entry.entity_ids:
                 continue
+            entry = copy.deepcopy(entry)
             entry.entity_ids = replaced
             entry.updated_at = now
             self.write_entry(scope, entry, keep_revision=True)
@@ -582,6 +885,7 @@ class MemoryStore:
         source.updated_at = now
         self.write_entry(scope, source, keep_revision=True)
 
+    @_synchronized
     def set_relations(self, scope: str, entry_id: str, relations: list[Relation]) -> None:
         """整体替换一个实体的关系边；不生成 revision，不刷新 updated_at 之外的维护字段。"""
         entry_id = sanitize_id(entry_id)
@@ -595,6 +899,7 @@ class MemoryStore:
         entry.updated_at = utc_now()
         self.write_entry(scope, entry, keep_revision=False, write_log=False)
 
+    @_synchronized
     def mark_review(self, scope: str, entry_id: str, kind: str, note: str) -> Entry:
         """把实体放进健康队列（kind 为空表示清除）。只更新维护字段。"""
         entry = self.open(scope, entry_id)
@@ -609,6 +914,7 @@ class MemoryStore:
             scope, entry, keep_revision=False, write_log=False, touch_updated=False
         )
 
+    @_synchronized
     def apply_review(
         self,
         scope: str,
@@ -623,8 +929,9 @@ class MemoryStore:
     ) -> Entry:
         """执行复核状态机（语义对齐 Go ``Store.ApplyReview``，corrected 按群聊策略直接采纳）。
 
-        ``corrected`` 会把修正稿直接写入正文（覆盖前保存 revision，管理页可回滚），
-        并清空复核状态；正文未变化时只清状态、不记 revision。
+        ``corrected`` 把修正稿直接写入档案（覆盖前保存 revision，管理页可回滚）：
+        ``content_patch`` 只改正文，``summary_patch`` 只改摘要；两者都缺才报错，
+        仅有 summary 时不会把正文缩成摘要。正文/摘要未变化时只清状态、不记 revision。
         """
         entry = self.open(scope, entry_id)
         if entry is None:
@@ -643,10 +950,13 @@ class MemoryStore:
                 entry.review_note = ""
                 entry.review_patch = ""
         elif verdict == "corrected":
-            patch = limit_runes((content_patch or "").strip(), MAX_ENTITY_CONTENT_RUNES)
-            if not patch:
-                patch = limit_runes((summary_patch or "").strip(), MAX_SUMMARY_RUNES)
-            if not patch:
+            new_content = limit_runes(
+                (content_patch or "").strip(), MAX_ENTITY_CONTENT_RUNES
+            )
+            new_summary = limit_runes(
+                (summary_patch or "").strip(), MAX_SUMMARY_RUNES
+            )
+            if not new_content and not new_summary:
                 raise StoreError("corrected review needs a patch")
             entry.failed_checks = 0
             entry.review = ""
@@ -656,8 +966,13 @@ class MemoryStore:
             )
             if confidence > 0:
                 entry.confidence = clamp_confidence(confidence)
-            if patch != entry.content:
-                entry.content = patch
+            content_changed = bool(new_content) and new_content != entry.content
+            summary_changed = bool(new_summary) and new_summary != entry.summary
+            if content_changed:
+                entry.content = new_content
+            if summary_changed:
+                entry.summary = new_summary
+            if content_changed or summary_changed:
                 entry.author = "review"
                 body_changed = True
         elif verdict == "unsupported":
@@ -699,12 +1014,14 @@ class MemoryStore:
         )
         return updated
 
+    @_synchronized
     def delete_entry(self, scope: str, entry_id: str) -> None:
         """永久删除一条记忆及其全部 revision（旧接口，等价于 ``delete``）。"""
         self.delete(scope, entry_id)
 
     # ---------- 控制台写操作 ----------
 
+    @_synchronized
     def edit_body(self, scope: str, entry_id: str, content: str) -> Entry:
         """替换正文并记录 revision；作者记为 console。"""
         entry = self._require_entry(scope, entry_id)
@@ -712,55 +1029,73 @@ class MemoryStore:
         entry.author = "console"
         return self.write_entry(scope, entry)
 
+    @_synchronized
     def set_archived(self, scope: str, entry_id: str, archived: bool) -> Entry:
         entry = self._require_entry(scope, entry_id)
         entry.archived = bool(archived)
         return self.write_entry(scope, entry)
 
+    @_synchronized
     def delete(self, scope: str, entry_id: str) -> None:
-        """永久删除条目及其全部 revision 快照。"""
+        """永久删除条目及其全部 revision 快照（含等价旧 scope 里的副本）。"""
+        scope = (scope or "").strip()
         entry = self._require_entry(scope, entry_id)
-        try:
-            Path(entry.path).unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            raise StoreError(f"删除失败：{exc}") from exc
-        directory = self.scope_path(scope) / "revisions"
-        if directory.is_dir():
-            for path in directory.iterdir():
-                name = path.name
-                if (
-                    path.is_file()
-                    and name.startswith(entry.id + ".")
-                    and name.endswith(".md")
-                ):
+        targets = self.equivalent_scopes(scope) or [scope]
+        for actual in targets:
+            scope_path = self.scope_path(actual)
+            for sub in ("entities", "points"):
+                directory = scope_path / sub
+                if not directory.is_dir():
+                    continue
+                for path in directory.rglob("*.md"):
+                    if not path.is_file() or path.stem != entry.id:
+                        continue
                     try:
                         path.unlink()
-                    except OSError:
+                    except FileNotFoundError:
                         pass
+                    except OSError as exc:
+                        raise StoreError(f"删除失败：{exc}") from exc
+            revision_dir = scope_path / "revisions"
+            if revision_dir.is_dir():
+                for path in revision_dir.iterdir():
+                    name = path.name
+                    if (
+                        path.is_file()
+                        and name.startswith(entry.id + ".")
+                        and name.endswith(".md")
+                    ):
+                        try:
+                            path.unlink()
+                        except OSError:
+                            pass
+            self._bump(actual)
         self._bump(scope)
 
+    @_synchronized
     def revisions(self, scope: str, entry_id: str) -> list[str]:
-        """返回某个条目的 revision 文件名，新的在前。"""
+        """返回某个条目的 revision 文件名（合并等价旧 scope），新的在前。"""
         wanted = sanitize_id(entry_id)
         if not wanted:
             return []
-        directory = self.scope_path(scope) / "revisions"
-        if not directory.is_dir():
-            return []
-        names = [
-            path.name
-            for path in directory.iterdir()
-            if path.is_file()
-            and path.name.startswith(wanted + ".")
-            and path.name.endswith(".md")
-        ]
-        names.sort(reverse=True)
-        return names
+        names: set[str] = set()
+        for actual in self.equivalent_scopes(scope):
+            directory = self.scope_path(actual) / "revisions"
+            if not directory.is_dir():
+                continue
+            for path in directory.iterdir():
+                if (
+                    path.is_file()
+                    and path.name.startswith(wanted + ".")
+                    and path.name.endswith(".md")
+                ):
+                    names.add(path.name)
+        return sorted(names, reverse=True)
 
+    @_synchronized
     def restore_revision(self, scope: str, entry_id: str, revision: str) -> Entry:
         """先把当前版本存成 revision，再写回指定快照。"""
+        scope = (scope or "").strip()
         wanted = sanitize_id(entry_id)
         revision = (revision or "").strip()
         if (
@@ -772,32 +1107,52 @@ class MemoryStore:
         ):
             raise StoreError("revision 不合法")
         entry = self._require_entry(scope, wanted)
-        source = self.scope_path(scope) / "revisions" / revision
-        if not source.is_file():
+        source: Path | None = None
+        for actual in self.equivalent_scopes(scope):
+            candidate = self.scope_path(actual) / "revisions" / revision
+            if candidate.is_file():
+                source = candidate
+                break
+        if source is None:
             raise StoreError("revision 不存在")
-        # 快照本身可能来自旧版本，用它的内容覆盖当前文件。
-        raw = source.read_bytes()
-        current = Path(entry.path)
-        if current.is_file():
+        try:
+            decoded = decode_entry(source.read_bytes(), strict=False)
+        except (FrontmatterError, OSError) as exc:
+            raise StoreError("revision 不合法") from exc
+        decoded.scope = scope
+        raw = encode_entry(decoded)
+        target_path = self._entry_path(scope, entry)
+        previous_path = target_path if target_path.is_file() else Path(entry.path)
+        if previous_path.is_file():
             try:
-                self._save_revision(scope, entry, current.read_bytes())
-            except OSError:
-                pass
-        _atomic_write(current, raw)
+                self._save_revision(scope, entry, previous_path.read_bytes())
+            except OSError as exc:
+                logger.warning(
+                    "恢复 revision 前保存当前快照失败 scope=%s id=%s: %s",
+                    scope,
+                    entry.id,
+                    exc,
+                )
+        _atomic_write(target_path, raw)
         self._bump(scope)
-        restored = self._read_file(current, scope)
+        restored = self._read_file(target_path, scope)
         if restored is not None:
             entry = restored
         return entry
 
     # ---------- 天标记 ----------
 
+    @_synchronized
     def extracted(self, scope: str, day) -> bool:
         from .messages import parse_day
 
         text = parse_day(day)
-        return (self.scope_path(scope) / "extract" / text).is_file()
+        for actual in self.equivalent_scopes(scope) or [scope]:
+            if (self.scope_path(actual) / "extract" / text).is_file():
+                return True
+        return False
 
+    @_synchronized
     def mark_extracted(self, scope: str, day) -> None:
         from .messages import parse_day
 
@@ -807,6 +1162,7 @@ class MemoryStore:
             format_time(utc_now()) + "\n", encoding="utf-8"
         )
 
+    @_synchronized
     def attach_entity_ids(self, scope: str, entry_id: str, entity_ids: list[str]) -> Entry:
         """替换一条记忆点的归属档案列表。"""
         entry = self._require_entry(scope, entry_id)
@@ -821,6 +1177,7 @@ class MemoryStore:
 
     # ---------- 统计 ----------
 
+    @_synchronized
     def stats(self) -> "StoreStats":
         stats = StoreStats()
         for scope in self.scopes():

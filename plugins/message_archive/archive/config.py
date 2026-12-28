@@ -4,7 +4,6 @@
 
     <data_dir>/messages/<hex(scope)>/<YYYY-MM-DD>.jsonl
     <data_dir>/media/<sha 前两位>/<sha256><ext>
-    <data_dir>/forward_records/<hex(scope)>.json
 
 ``data_dir`` 留空时使用插件数据目录（``StarTools.get_data_dir("message_archive")``）。
 """
@@ -15,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 
-from .media import DEFAULT_MAX_MEDIA_BYTES
+from .media import DEFAULT_FETCH_TIMEOUT_SEC, DEFAULT_MAX_MEDIA_BYTES
 
 
 @dataclass
@@ -24,12 +23,19 @@ class Settings:
     data_dir: Path = field(default_factory=Path)
     messages_dir: Path = field(default_factory=Path)
     media_dir: Path = field(default_factory=Path)
-    forward_records_dir: Path = field(default_factory=Path)
     plugin_data_dir: Path = field(default_factory=Path)
     media_archive_enabled: bool = True
     media_max_bytes: int = DEFAULT_MAX_MEDIA_BYTES
+    media_fetch_remote_enabled: bool = True
+    media_fetch_timeout_sec: int = DEFAULT_FETCH_TIMEOUT_SEC
     retention_days: int = 0
     retention_auto: bool = False
+    retention_auto_dry_run: bool = False
+    size_warn_mb: int = 2048
+    size_warn_disk_percent: int = 80
+    size_check_interval_hours: int = 6
+    ai_tools_enabled: bool = True
+    ai_tool_cross_scope: bool = False
 
     @property
     def messages_root(self) -> Path:
@@ -38,10 +44,6 @@ class Settings:
     @property
     def media_root(self) -> Path:
         return self.media_dir
-
-    @property
-    def forward_records_root(self) -> Path:
-        return self.forward_records_dir
 
 
 def _get(config: object, key: str, default: object) -> object:
@@ -114,14 +116,41 @@ def load_settings(config: object, plugin_data_dir: str | Path) -> Settings:
         data_dir=data_dir,
         messages_dir=data_dir / "messages",
         media_dir=data_dir / "media",
-        forward_records_dir=data_dir / "forward_records",
         plugin_data_dir=base,
         media_archive_enabled=_as_bool(
             _get(config, "media_archive_enabled", True), True
         ),
         media_max_bytes=media_max_mb * 1024 * 1024,
+        media_fetch_remote_enabled=_as_bool(
+            _get(config, "media_fetch_remote_enabled", True), True
+        ),
+        media_fetch_timeout_sec=_as_int(
+            _get(config, "media_fetch_timeout_sec", DEFAULT_FETCH_TIMEOUT_SEC),
+            DEFAULT_FETCH_TIMEOUT_SEC,
+            minimum=1,
+            maximum=600,
+        ),
         retention_days=_as_int(
             _get(config, "retention_days", 0), 0, minimum=0, maximum=36500
         ),
         retention_auto=_as_bool(_get(config, "retention_auto", False), False),
+        retention_auto_dry_run=_as_bool(
+            _get(config, "retention_auto_dry_run", False), False
+        ),
+        size_warn_mb=_as_int(
+            _get(config, "size_warn_mb", 2048), 2048, minimum=0, maximum=10485760
+        ),
+        size_warn_disk_percent=_as_int(
+            _get(config, "size_warn_disk_percent", 80), 80, minimum=0, maximum=100
+        ),
+        size_check_interval_hours=_as_int(
+            _get(config, "size_check_interval_hours", 6),
+            6,
+            minimum=1,
+            maximum=168,
+        ),
+        ai_tools_enabled=_as_bool(_get(config, "ai_tools_enabled", True), True),
+        ai_tool_cross_scope=_as_bool(
+            _get(config, "ai_tool_cross_scope", False), False
+        ),
     )

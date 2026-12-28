@@ -43,7 +43,7 @@ plugins/memory_person/
 │   ├── index.py            # by_id / by_key / by_name / 倒排 token、候选评分、墓碑跳转
 │   ├── search.py           # 检索打分、结果裁剪、memory_open、MemoryService
 │   ├── guidance.py         # 系统提示记忆引导语
-│   ├── scope.py            # 旧会话 ID → unified_msg_origin 映射
+│   ├── scope.py            # 会话 scope 解析、稳定逻辑键与旧 scope 等价兼容
 │   ├── importer.py         # 旧 markdown 快照导入器 + CLI
 │   ├── config.py           # 配置解析与边界收敛
 │   ├── ids.py              # 实体 ULID 风格 ID / 稳定记忆点 ID
@@ -60,6 +60,7 @@ plugins/memory_person/
 │   ├── graph.py            # 记忆图谱 JSON
 │   ├── admin.py            # 管理页业务层：列表/搜索/详情/写操作
 │   ├── state.py            # 每 scope 摘要启用开关
+│   ├── preview_overlay.py  # 预览服务写操作的隔离持久化覆盖层
 │   └── scheduler.py        # 启动补跑 + 每日定时
 ├── views/memory/           # Dashboard 独立插件页
 │   ├── index.html          # 管理页
@@ -104,7 +105,7 @@ plugins/memory_person/
 <archive_data>/messages/<hex(scope)>/<YYYY-MM-DD>.jsonl   # 消息记录（只读）
 <archive_data>/scope_names.json                           # scope → 群名索引
 <archive_data>/media/<sha 前两位>/<sha256><ext>           # 媒体文件（内容寻址）
-<archive_data>/forward_records/<hex(scope)>.json          # 合并转发索引约定（可选）
+<archive_data>/schema.json                                # 跨插件读取契约版本标记（可选）
 ```
 
 - `<archive_data>` 的解析：默认取 `StarTools.get_data_dir("message_archive")`，并跟随
@@ -119,10 +120,11 @@ plugins/memory_person/
   （`scope -> {"name": "...", "updated_at": "..."}`）；索引缺失、坏 JSON 或未匹配时回退
   “群 <短id>” / 既有短 id 逻辑，不报错、不跨群误配。
 - 附件：读取 `attachments[i].archive_path`（归档内绝对路径）；旧记录缺该字段或为空串时回退
-  组件原 `path` 仅作兼容，不保证原路径仍存在。`forward_records` 由 `message_archive` 代管，
-  本插件不消费其内容，但保持目录约定兼容。
-- 兼容版本：`memory_person 0.7.0` ↔ `message_archive 0.2.1`（以及更早的 0.2.0 / 0.1.0
-  归档记录：缺 `attachments` / `archive_*` / `group_name` 字段时正常降级）。
+  组件原 `path` 仅作兼容，不保证原路径仍存在。`message_archive` 0.4.x 起不再代管
+  `forward_records` 转发索引目录，本插件也不消费该目录。
+- 兼容版本：`memory_person 0.9.0` ↔ `message_archive 0.4.5`（以及更早的 0.2.x / 0.1.0
+  归档记录：缺 `attachments` / `archive_*` / `group_name` / `raw_event` / `archive_event`
+  字段时正常降级）。
 
 消息记录每行一条 JSON，字段：`at`（带时区 ISO 时间）、`ts`、`day`、`scope`、`sender_id`、
 `sender_name`、`message_id`、`text`、`direction`（`in`/`out`）、`at_bot`、`types`；
@@ -148,6 +150,10 @@ plugins/memory_person/
   并记忆状态；2D 时间线改为连续时间带与自适应日期轴（日宽随点数自适应、局部时间槽抖动、
   均匀散布与轻量碰撞避让）；2D 拾取支持自适应半径、最近节点吸附与标签矩形命中，时间线点击
   空白不再重置相机。
+- 0.8.0 / 0.9.0：运行时 scope 默认使用与 UMO 解耦的稳定逻辑键（`scope_mode=canonical`，
+  旧 UMO 数据按逻辑会话等价回退读取并幂等迁移）；审查修复与后端优化（索引/摘要/消息读取
+  缓存、复核与去重边界）；预览服务写操作的隔离持久化覆盖层（草稿覆盖层、TTL、损坏降级）；
+  管理页/星系前端性能优化与页内对话框统一。
 
 ## 配置项
 
@@ -159,13 +165,14 @@ plugins/memory_person/
 | `data_dir` | string | `""` | 记忆库根目录（store root）；留空用插件数据目录下的 `memory/`；相对路径相对于插件数据目录 |
 | `scope_map` | dict | `{}` | 旧会话 ID → 新 scope（`unified_msg_origin`）映射；导入时使用 |
 | `scope_map_file` | string | `""` | `conversation-map.json` 路径；与 `scope_map` 合并，`scope_map` 优先 |
+| `scope_mode` | string | `canonical` | 运行时 scope 生成方式：`canonical` = 与当前 UMO 解耦的稳定逻辑键（推荐），`umo` = 沿用旧 `unified_msg_origin` |
 | `unmapped_policy` | string | `legacy` | 未映射旧会话：`legacy`（`legacy:<旧ID>` 只读）/ `keep` / `skip` |
 | `max_results` | int | `8` | 单次检索默认条数（1–20） |
 | `max_result_bytes` | int | `4096` | `memory_search` 单次响应上限（含信封） |
 | `inject_count` | int | `0` | 每轮自动注入的条数；0 = 只走工具 + 提示词引导 |
 | `inject_budget_chars` | int | `800` | 自动注入的字符预算；超出后整条截断 |
 | `guidance_enabled` | bool | `true` | 追加系统提示记忆引导语（只追加，不覆盖人格设定） |
-| `allowed_scopes` | list | `[]` | 允许查询的 scope 白名单；空 = 所有已导入 scope |
+| `allowed_scopes` | list | `[]` | 允许查询的 scope 白名单（UMO 或稳定逻辑键，按逻辑会话等价匹配）；空 = 所有已导入 scope |
 | `page_size` | int | `50` | 管理页列表每页条数（10–200） |
 | `graph_enabled` | bool | `true` | 启用记忆星系页面与图谱接口；关闭后管理页隐藏入口 |
 | `backup_keep` | int | `10` | 合并前自动备份保留的份数（0 = 不清理） |
@@ -193,12 +200,90 @@ plugins/memory_person/
 | `dedupe_enabled` | bool | `true` | 跨日自动合并重复档案（合并前备份） |
 | `auto_merge_score` | string | `"0.9"` | 自动合并阈值（0.5–1.0） |
 | `remember_enabled` | bool | `false` | 允许模型调用 `memory_remember` 主动写入 |
-| `scope_enabled` | dict | `{}` | 每 scope 开关 `{scope: true/false}`；`legacy:` scope 永远只读 |
+| `scope_enabled` | dict | `{}` | 每 scope 开关默认值 `{scope: true/false}`（UMO 或稳定逻辑键，按逻辑会话归一并兼容旧键）；只对尚未写入 `state.json` 的 scope 生效，管理页开关优先；`legacy:` scope 永远只读 |
 | `state_file` | string | `""` | scope 开关状态文件；留空用插件数据目录下的 `state.json` |
 
-**scope 开关规则**：升级到本版本时，记忆库中已存在且不是 `legacy:` 的 scope
-首次自动启用；之后新出现的会话默认不摘要，需要在 `scope_enabled` 里显式打开，
-或通过管理页的 scope 开关启用。状态保存在 `state.json`。
+**scope 开关规则**：首次初始化（`state.json` 不存在）时，记忆库中已存在且不是
+`legacy:` 的 scope 自动启用（已导入的会话）；之后新出现的会话默认
+不摘要，需要在插件配置 `scope_enabled` 或管理页显式打开。管理页开关写入
+`state.json`（唯一事实源）并覆盖配置默认值，同时镜像回旧版 KV `memory_scopes`
+兼容旧前端；升级后首次访问管理页会把旧 KV 里开启的 scope 一次性迁移进状态
+文件（`legacy_kv_migrated` 标记避免已关闭的旧键复活）。
+
+### scope 稳定逻辑键（`scope_mode=canonical`，默认）
+
+AstrBot 开启 `unique_session` 后，同一条群消息的 `unified_msg_origin` 会随
+发送者变化（如 `platform:GroupMessage:<发送者>_<群号>`），若直接拿 UMO 当
+scope，旧记忆会找不到或错位。默认的 `canonical` 模式把「逻辑归属」与当前
+UMO 解耦：
+
+- 群：`<platform_id>:group:<群号>`（群号从 `event.get_group_id()` 或旧 UMO
+  的 session 后缀还原，兼容 `_` / `%` 分隔的 unique_session）；
+- 私聊：`<platform_id>:private:<用户 ID>`。
+
+兼容与迁移：
+
+- 旧 UMO / unique_session UMO / 旧的 bare 群号 / `legacy:` scope 通过
+  `scope_equivalent` 等价匹配读取，无需手动改数据即可读到旧记忆；
+- 插件启动时对所有旧 scope 做**幂等迁移**（只复制到稳定键目录，目标已存在
+  则跳过，绝不删除旧目录、不覆盖新数据）；迁移失败也不影响回退读取；
+- 管理页与记忆星系按逻辑会话归并行，行/目录项带 `aliases`（含旧 UMO 与稳定
+  键），按任一写法请求都能匹配到同一行；`message_archive` 的群名索引与
+  `scope_map` 正反向映射同样按逻辑会话匹配；
+- 需要完全沿用旧行为时把 `scope_mode` 设为 `umo`（不迁移、不归并）。
+
+
+## 消息副本格式
+
+消息归档由 `message_archive` 插件写入（格式、附件元数据、只读查询约定见
+`plugins/message_archive/README.md`）：
+
+```text
+<messages_root>/<hex(scope)>/<YYYY-MM-DD>.jsonl
+```
+
+每行一条 JSON，字段：`at`（带时区 ISO 时间）、`ts`、`day`、`scope`、
+`sender_id`、`sender_name`、`message_id`、`text`、`direction`（`in`/`out`）、
+`at_bot`、`types`；新记录还带 `attachments`（媒体元数据）与可选 `extra`。
+本插件只读取其中 `text` / `message_id` 等既有字段，旧格式没有 `attachments`
+也能正常读。
+
+读回接口：`memory.messages.MessageStore.read_day(scope, day)` 与
+`iter_range(scope, start, end)`，按「主归档目录 → 旧目录」逐天回退；
+`find_message(scope, message_ids)` 供证据按平台消息 ID 回查（同样归档优先、
+旧目录回退）。附件路径用 `attachment_path` / `record_attachment_paths` 读取：
+优先归档内稳定的 `archive_path`，旧记录缺该字段时回退组件原 `path`/`file`。
+`append` 仍保留在代码里但不再由插件调用。**没有 cleanup / TTL 方法**。
+
+> 0.5.1：补充归档附件路径辅助与 `find_message` 证据回查；不改变存储布局，
+> 仍由 `message_archive` 统一写入与迁移。
+>
+> 0.5.2：修复记忆图谱收件箱（`_graph_inbox`）对 `DedupePair` 的属性访问
+> （`pair.a` / `pair.b` / `pair.score` / `pair.reasons`）；有疑重复对时
+> `build_graph` / `graph_payload` 不再抛 `TypeError`，并补充回归测试。
+>
+> 0.5.3：管理页与记忆星系的 scope 标签优先读取 `message_archive` 的
+> `<archive_data>/scope_names.json` 群名索引（复用归档数据目录推导，显式配置
+> `archive_data_dir` 优先），找不到时回退“群 <短id>”/既有短 id 逻辑。scope 列表、
+> `graph_catalog` 与单 scope `graph_payload`/`build_graph` 使用同一名称；索引缺失、
+> 坏 JSON 或未匹配时不报错。匹配先精确、再 `scope_map` 正反向，最后按
+> `unified_msg_origin` 结构规范化（仅同平台/同会话/同类型或旧 bare id 对应唯一
+> canonical 时匹配，多候选歧义回退，不跨群/跨平台误配）。
+>
+> 0.5.4：证据复核的 `corrected`（档案正文与证据矛盾）直接采纳修正正文并生效：
+> 写入 `content` 前保存 revision（管理页可回滚），同时清空 `review` / `review_patch`、
+> `failed_checks` 归零并记录 `review_note`（「复核自动修正：…」）；新旧正文相同时
+> 只清复核状态。`unsupported` 两次自动归档与 `time_sensitive` 设 `stale_after` 不变。
+>
+> 0.6.0：合入记忆星系降噪与浏览改造（`GALAXY_DECLUTTER.md`：L1/L2/L3 分层入口、
+> 社区命名阈值 5 次、移除时段分区等）及详情抽屉高度贴合内容修复。
+>
+> 0.6.1：2D 聚焦视图的 1 跳/2 跳参考圆环跟随相机平移与缩放（此前拖动后圆环停在居中位置）。
+>
+> 0.7.0：星系页交互优化：L3 参与者 chip 可定位并打开对应人物档案；顶部筛选/工具条默认折叠并记忆状态；
+> 2D 时间线改为连续时间带与自适应日期轴：按日期连续铺开、日宽随点数自适应，节点用局部时间槽抖动与
+> 黄金比例序列均匀散布并做轻量碰撞松弛；2D 拾取支持自适应半径、最近节点吸附与标签矩形命中，
+> 时间线点击空白不再重置相机（3D 视图行为保持不变）。
 
 ## 摘要流水线
 
@@ -213,13 +298,18 @@ plugins/memory_person/
 5. **写入**：先写实体（覆盖前存 revision），再合并被吸收档案，最后写稳定 ID
    的 L3 记忆点（重跑覆盖，不重复）。任一阶段失败不写天标记，下次补跑。
 6. **关系边**：只接受候选档案里的端点，每档案每天最多 20 条边。
-7. **复核**：每晚最多 25 条/scope；`corrected` 直接将修正正文写入档案（覆盖前保留
-   revision，可在管理页回滚），`unsupported` 连续两次自动归档，`time_sensitive` 设 `stale_after`。
+7. **复核**：每晚最多 25 条/scope；证据优先从 `message_archive` 回查记忆点当天与档案
+   名称/别名相关的原始消息（最多 8 条，读不到消息时降级为只用记忆点），无证据也没有
+   记忆点时直接标记 `unverified` 并在 7 天冷却期内不再进入队列；`corrected` 按模型返回
+   的字段修正（有 `content` 改正文、有 `summary` 改摘要，只给 summary 时不会覆盖正文；
+   覆盖前保留 revision，可在管理页回滚），`unsupported` 连续两次自动归档，`time_sensitive`
+   设 `stale_after`。
 
 ## 合并、备份与 undo
 
 - 自动合并阈值为评分 ≥ 0.9 且共享强 key；名称相似但无强 key 的只进健康队列。
-- 每对合并前把整个 scope 复制到 `<store>/backups/<时间戳>-dedupe/`。
+- 每轮去重在第一次合并前把整个 scope 复制到 `<store>/backups/<时间戳>-dedupe/`
+  （同一轮的所有合并共享这一份备份；`backup_keep=0` 表示不清理旧备份）。
 - 管理命令（需要 AstrBot 管理员权限）：
 
 ```text
@@ -325,7 +415,7 @@ views:
 | 方法 | 路由 | 作用 |
 | --- | --- | --- |
 | GET | `scopes` | scope 列表、开关、条数、分页大小、是否管理员 |
-| POST | `scope` | 开/关某个 scope（存 KV `memory_scopes`） |
+| POST | `scope` | 开/关某个 scope（写入 StateStore `state.json`，并镜像到 KV `memory_scopes` 兼容旧版；首次访问管理页会把旧 KV 一次性迁移进状态文件） |
 | GET | `entries` | `scope/q/archived/limit/offset/kind` 列表与搜索 |
 | GET | `entry` | 单条完整正文 + 最近修订 |
 | GET | `revisions` | 修订文件名列表（新 → 旧） |
@@ -359,7 +449,7 @@ views:
 - 不做 embedding / 向量检索，不联网，不存密钥；
 - 不做消息采集与消息 TTL / 自动删除；消息归档由 `message_archive` 负责并默认永久保留；
 - 摘要会把当天消息发送给用户配置的 LLM provider；
-- 复核得出 `corrected` 时自动改写正文（保留 revision 可回滚），不保留待人工确认的草稿；
+- 复核得出 `corrected` 时自动改写正文/摘要（只返回哪个字段就只改哪个；保留 revision 可回滚），不保留待人工确认的草稿；
 - 不处理 AstrBot 的 `platform_message_history`；
 - 不解决「旧微信群 vs 新平台群」的语义错位，映射必须人工决定；
 - 3D 记忆星系依赖仓库内置的 vendor 前端库（three.js / 3d-force-graph），离线可用但体积较大；
@@ -385,12 +475,21 @@ bigram、排序、归档/墓碑、越权 scope、跨会话、结果裁剪、`mem
 2D 与社区分区约束、详情抽屉高度）、预览服务（合成数据与快照只读）、scope 标签读取
 `message_archive` 群名索引与回退/规范化匹配不跨群、参数校验、鉴权与返回结构）；
 相关度阶梯、`memory_open` 结构与修订、注入字符预算、提示词引导、默认 0 条不注入、
-scope 关闭时工具拒绝；插件加载与工具调用。测试数据全部为合成值。
+scope 关闭时工具拒绝；稳定逻辑 scope（unique_session 切换同群仍读旧记忆、旧 UMO /
+unique_session / 稳定键等价匹配、新旧数据共存同 ID 优先、迁移幂等且不覆盖稳定键、
+消息别名合并去重、StateStore 旧键规范化、管理页/星系页归并与 `aliases`、
+`scope_mode=umo` 保持旧行为）；后端优化（索引/摘要/消息读取缓存、复核与去重边界）、
+预览写操作持久化（覆盖层隔离、TTL、损坏降级、快照只读）、页内对话框回归、
+前端性能约束（星系按需加载 3D、渲染与交互）；插件加载与工具调用。测试数据全部为合成值。
 
 ## 设计说明
 
 1. **存储只用 markdown，没有 SQLite**：markdown 主存 + 内存索引，当前数据规模下全量扫描足够，不引入 FTS5。
-2. **运行时 scope 直接用 `unified_msg_origin`**；`memory_person` 的映射在导入旧会话时使用。
+2. **运行时 scope 默认用稳定逻辑键（`scope_mode=canonical`）**：早期直接使用
+   `unified_msg_origin`，但 AstrBot 开启 `unique_session` 后同一条群消息的 UMO 会随发送者变化。
+   现在默认把逻辑归属（`platform:group:<群号>` / `platform:private:<用户ID>`）与当前 UMO 解耦，
+   旧 UMO 数据通过等价匹配回退读取并幂等迁移；设 `scope_mode=umo` 可退回旧行为。
+   `memory_person` 的旧会话映射在导入旧数据时使用。
 3. **工具名**：对外提供 `memory_open`，同时保留 `memory_get` 别名兼容旧调用。
 4. **打分**：在 120/80/60/40/20 阶梯基础上，为 id/tag/participants/type/kind 补了较小权重；
    CJK bigram 采用「去掉空白后所有 bigram 命中」的宽松召回。
@@ -399,8 +498,10 @@ scope 关闭时工具拒绝；插件加载与工具调用。测试数据全部�
 7. **响应上限 4 KiB**：`max_result_bytes` 控制 `memory_search` 返回体积。
 8. **每轮注入默认关闭**：`inject_count=0`，避免无谓占用上下文；需要时再开启。
 9. **`data_dir` 是 store root，导入器 `--to` 是插件数据目录**：两种语义在配置与 CLI 帮助里分别写明。
-10. **页面不用 `window.confirm/prompt`**：AstrBot 插件页沙箱没有 `allow-modals`，管理页与星系页的
-    确认/编辑都使用页内对话框。
+10. **页面不用 `window.confirm/prompt/alert`**：AstrBot 插件页沙箱没有 `allow-modals`，原生弹窗会被静默吞掉。
+    管理页与星系页的确认/输入统一使用页内对话框（`app.js` 的 `openModal/confirmAction/promptText`
+    与 `memory-galaxy.js` 的 `openDialog/confirmDialog/promptDialog`），删除/归档/合并/重命名/编辑正文等
+    操作在 sandbox iframe 中都可正常完成；回归检查见 `tests/test_views_dialogs.py`。
 11. **消息采集已迁到 `message_archive`**：本插件不再注册消息采集钩子；旧 `capture_enabled` 配置键保留但无效，
     旧消息目录只读回退，迁移由 `message_archive` 启动流程负责。
 

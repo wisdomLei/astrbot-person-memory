@@ -22,7 +22,7 @@
       <div class="fg-ring" id="fgRing1"><span>1 跳</span></div>
       <div class="fg-center"></div>
     </div>
-    <div id="labels"></div>
+    <div id="labels" aria-hidden="true"></div>
 
     <div id="chrome" class="tools-collapsed">
       <header class="topbar glass">
@@ -43,7 +43,7 @@
           <div class="scope-pop glass" id="scopePop">
             <label class="scope-search">
               <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.2-3.2"></path></svg>
-              <input id="scopeFilter" type="search" autocomplete="off" placeholder="搜索群 / 会话名或 ID…">
+              <input id="scopeFilter" type="search" autocomplete="off" aria-label="搜索群或会话" placeholder="搜索群 / 会话名或 ID…">
             </label>
             <div class="scope-list" id="scopeList" role="listbox" aria-label="记忆群列表"></div>
             <div class="scope-foot" id="scopeFoot"></div>
@@ -63,24 +63,24 @@
           </button>
           <label class="search">
             <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.2-3.2"></path></svg>
-            <input id="searchInput" type="search" autocomplete="off" placeholder="搜索名字 / 摘要 / 标签…">
+            <input id="searchInput" type="search" autocomplete="off" aria-label="搜索节点名字、摘要或标签" placeholder="搜索名字 / 摘要 / 标签…">
             <span id="searchHits"></span>
           </label>
           <button class="icon-btn mode-btn" id="modeBtn" type="button" title="切换平面 / 立体布局"
                   aria-pressed="false">3D</button>
-          <button class="icon-btn" id="orbitBtn" type="button" title="自转：关" aria-pressed="false">
+          <button class="icon-btn" id="orbitBtn" type="button" title="自转：关" aria-label="切换星系自转" aria-pressed="false">
             <svg viewBox="0 0 24 24"><path d="M20.4 12a8.4 8.4 0 1 1-2.5-6"></path><path d="M20.5 4.5v4.2h-4.2"></path></svg>
           </button>
           <button class="icon-btn" id="focusExitTopBtn" type="button" hidden title="退出聚焦子图" aria-label="退出聚焦">
             <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"></path></svg>
           </button>
-          <button class="icon-btn" id="resetBtn" type="button" title="重置视角">
+          <button class="icon-btn" id="resetBtn" type="button" title="重置视角" aria-label="重置视角">
             <svg viewBox="0 0 24 24"><path d="M4 11a8 8 0 1 1 2.4 5.7"></path><path d="M4 5v6h6"></path></svg>
           </button>
-          <button class="icon-btn" id="themeBtn" type="button" title="切换深浅色">
+          <button class="icon-btn" id="themeBtn" type="button" title="切换深浅色" aria-label="切换深浅色">
             <svg viewBox="0 0 24 24"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a6.6 6.6 0 0 0 9.8 9.8Z"></path></svg>
           </button>
-          <a class="icon-btn" href="./index.html" title="返回记忆管理">
+          <a class="icon-btn" href="./index.html" title="返回记忆管理" aria-label="返回记忆管理">
             <svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"></path></svg>
           </a>
         </div>
@@ -88,27 +88,27 @@
       <div class="subbar glass">
         <div class="type-filters" id="typeFilters"></div>
         <div class="g-tools" id="galaxyTools">
-          <select class="tool-select" id="recentSelect" title="只看近期记忆">
+          <select class="tool-select" id="recentSelect" title="只看近期记忆" aria-label="只看近期记忆">
             <option value="0">全部时间</option>
             <option value="7">最近 7 天</option>
             <option value="30">最近 30 天</option>
           </select>
-          <select class="tool-select" id="edgeSelect" title="边显示策略">
+          <select class="tool-select" id="edgeSelect" title="边显示策略" aria-label="边显示策略">
             <option value="smart">智能边</option>
             <option value="all">全部边</option>
             <option value="none">隐藏边</option>
           </select>
           <button class="tool-btn active" id="labelsBtn" type="button" aria-pressed="true" title="显示/隐藏标签">标签</button>
-          <select class="tool-select" id="layoutSelect" title="布局模式：自由力导向 / 社区分区">
+          <select class="tool-select" id="layoutSelect" title="布局模式：自由力导向 / 社区分区" aria-label="布局模式">
             <option value="force">自由布局</option>
             <option value="community">社区分区</option>
           </select>
-          <select class="tool-select" id="clusterSelect" title="聚类折叠">
+          <select class="tool-select" id="clusterSelect" title="聚类折叠" aria-label="聚类折叠">
             <option value="off">不折叠</option>
             <option value="community">按聚类折叠</option>
             <option value="type">按类型折叠</option>
           </select>
-          <select class="tool-select" id="hopSelect" title="聚焦跳数">
+          <select class="tool-select" id="hopSelect" title="聚焦跳数" aria-label="聚焦跳数">
             <option value="1">聚焦 1 跳</option>
             <option value="2">聚焦 2 跳</option>
             <option value="all">聚焦全图</option>
@@ -152,7 +152,7 @@
     </aside>
 
     <div class="timeline glass" id="timelinePanel">
-      <button class="play-btn" id="playBtn" type="button" title="播放记忆生长">
+      <button class="play-btn" id="playBtn" type="button" title="播放记忆生长" aria-label="播放记忆生长">
         <svg viewBox="0 0 24 24" id="playIcon"><path d="M8 5v14l11-7z"></path></svg>
       </button>
       <div class="tl-main">
@@ -162,7 +162,7 @@
         </div>
         <div class="tl-track">
           <span class="tl-end" id="tlStart"></span>
-          <input class="tl-range" id="tlRange" type="range" min="0" max="1000" value="1000">
+          <input class="tl-range" id="tlRange" type="range" min="0" max="1000" value="1000" aria-label="时间线进度">
           <span class="tl-end" id="tlEnd"></span>
         </div>
       </div>
@@ -174,10 +174,10 @@
       <div class="lg-foot"><span id="legendHint">悬停高亮 · 点击详情</span><span class="fps" id="fps">-- fps</span></div>
     </div>
 
-    <div class="boot" id="boot">
+    <div class="boot" id="boot" role="status" aria-live="polite">
       <div class="boot-inner">
-        <div class="boot-ring"></div>
-        <div class="boot-text">正在点亮记忆星系</div>
+        <div class="boot-ring" aria-hidden="true"></div>
+        <div class="boot-text" id="bootText">正在点亮记忆星系</div>
       </div>
     </div>
     <div class="pick-tip" id="pickTip" aria-hidden="true"></div>
@@ -197,11 +197,11 @@
       <div class="g-modal node-list-dialog" role="dialog" aria-modal="true" aria-labelledby="nodeListTitle">
         <div class="nl-head">
           <h3 id="nodeListTitle">节点列表</h3>
-          <button class="nl-close" id="nodeListClose" type="button" title="关闭">×</button>
+          <button class="nl-close" id="nodeListClose" type="button" title="关闭" aria-label="关闭节点列表">×</button>
         </div>
         <div class="nl-tools">
-          <input id="nodeListSearch" type="search" autocomplete="off" placeholder="搜索名称 / 摘要 / 标签…">
-          <select id="nodeListSort" class="tool-select" title="排序方式">
+          <input id="nodeListSearch" type="search" autocomplete="off" aria-label="在节点列表中搜索" placeholder="搜索名称 / 摘要 / 标签…">
+          <select id="nodeListSort" class="tool-select" title="排序方式" aria-label="节点排序方式">
             <option value="importance">按权重</option>
             <option value="degree">按连接度</option>
             <option value="name">按名称</option>
@@ -211,12 +211,11 @@
         <div class="nl-list" id="nodeListItems"></div>
       </div>
     </div>
-    <div class="toast" id="toast"></div>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
   </div>
 </div>
 
-<script src="./assets/vendor/three.min.js"></script>
-<script src="./assets/vendor/3d-force-graph.min.js"></script>
-<script src="./assets/memory-galaxy.js"></script>
+<noscript><div class="boot"><div class="boot-inner"><div class="boot-text">记忆星系需要启用 JavaScript</div></div></div></noscript>
+<script src="./assets/memory-galaxy.js" defer></script>
 </body>
 </html>

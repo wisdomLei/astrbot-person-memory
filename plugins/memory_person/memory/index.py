@@ -5,7 +5,8 @@
 - ``by_id``：id → Entry；
 - ``by_key``：强标识（``wxid_*``、``*@chatroom``）→ id；
 - ``by_name``：``type|归一化名称`` → id 列表；
-- ``tokens``：token → id 集合（name/aliases/tags/summary/body 的倒排）。
+- ``tokens``：token → id 集合（name/aliases/tags/summary/body 的倒排），
+  只在首次访问时按需构建；lookup/candidates 路径不构建 bigram 倒排。
 
 索引永远不是事实来源，删掉只会触发一次重建。检索的匹配与打分在
 ``search.py``；这里只提供候选和墓碑跳转。
@@ -103,7 +104,8 @@ class ScopeIndex:
         self.by_id: dict[str, Entry] = {}
         self.by_key: dict[str, str] = {}
         self.by_name: dict[str, list[str]] = defaultdict(list)
-        self.tokens: dict[str, set[str]] = defaultdict(set)
+        self._entries = [entry for entry in entries if entry.id]
+        self._tokens: dict[str, set[str]] | None = None
 
         for entry in entries:
             if not entry.id:
@@ -119,11 +121,16 @@ class ScopeIndex:
                     self.by_key[normalized] = entry.id
             self.by_name[name_key(entry.type, entry.name)].append(entry.id)
 
-        for entry in entries:
-            if not entry.id:
-                continue
-            for token in _entry_tokens(entry):
-                self.tokens[token].add(entry.id)
+    @property
+    def tokens(self) -> dict[str, set[str]]:
+        """按需构建 token 倒排（lookup 路径不会触发）。"""
+        if self._tokens is None:
+            tokens: dict[str, set[str]] = defaultdict(set)
+            for entry in self._entries:
+                for token in _entry_tokens(entry):
+                    tokens[token].add(entry.id)
+            self._tokens = tokens
+        return self._tokens
 
     def __len__(self) -> int:
         return len(self.by_id)

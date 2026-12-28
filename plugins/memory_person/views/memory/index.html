@@ -26,9 +26,9 @@
         <h2>会话作用域</h2>
         <span class="muted" id="scopeCount"></span>
       </div>
-      <div class="scope-list" id="scopeList"></div>
+      <div class="scope-list" id="scopeList" aria-live="polite"><p class="empty">正在加载会话…</p></div>
       <form class="add-scope" id="addScopeForm">
-        <input id="addScopeInput" type="text" placeholder="手动添加 scope（unified_msg_origin）" autocomplete="off">
+        <input id="addScopeInput" type="text" placeholder="手动添加 scope（unified_msg_origin）" autocomplete="off" aria-label="手动添加作用域 ID">
         <button class="btn ghost" type="submit">添加并开启</button>
       </form>
     </aside>
@@ -41,16 +41,16 @@
         </div>
         <div class="toolbar">
           <label class="search">
-            <input id="searchInput" type="search" placeholder="搜索名称、摘要、正文、标签" autocomplete="off">
+            <input id="searchInput" type="search" placeholder="搜索名称、摘要、正文、标签" autocomplete="off" aria-label="搜索记忆条目">
           </label>
-          <label class="check"><input type="checkbox" id="archivedToggle"> 包含已归档</label>
+          <label class="check"><input type="checkbox" id="archivedToggle" aria-label="包含已归档"> 包含已归档</label>
           <button class="btn ghost" id="refreshBtn" type="button">刷新</button>
         </div>
       </div>
       <div class="table-head" id="tableHead">
         <span>条目</span><span class="col-updated">更新时间</span>
       </div>
-      <div class="entry-list" id="entryList">
+      <div class="entry-list" id="entryList" aria-live="polite">
         <p class="empty">从左侧选择一个会话查看记忆。</p>
       </div>
       <div class="pager" id="pager"></div>
@@ -59,7 +59,7 @@
 </div>
 
 <div class="modal-backdrop" id="modal" hidden>
-  <div class="modal" role="dialog" aria-modal="true">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" aria-describedby="modalText">
     <h3 id="modalTitle"></h3>
     <p id="modalText" class="modal-text"></p>
     <textarea id="modalInput" rows="10" hidden></textarea>
@@ -70,8 +70,9 @@
   </div>
 </div>
 
-<div class="toast" id="toast" hidden></div>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
+<noscript><p class="empty">记忆管理页需要启用 JavaScript。</p></noscript>
 <script type="module" src="./app.js"></script>
 </body>
 </html>

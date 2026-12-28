@@ -222,8 +222,10 @@ def test_capture_writes_group_name_and_updates_index(tmp_path, monkeypatch):
     root = tmp_path / "message_archive"
     records = plugin.store.read_day(SCOPE_GROUP, DAY)
     assert records[0]["group_name"] == "测试群"
-    assert records[1]["direction"] == "out"
-    assert records[1]["group_name"] == "测试群改名"
+    out_day = datetime.now(UTC).strftime("%Y-%m-%d")
+    outbound_records = plugin.store.read_day(SCOPE_GROUP, out_day)
+    assert outbound_records[0]["direction"] == "out"
+    assert outbound_records[0]["group_name"] == "测试群改名"
     private_records = plugin.store.read_day(SCOPE_PRIVATE, DAY)
     assert "group_name" not in private_records[0]
 
@@ -273,3 +275,39 @@ def test_capture_survives_scope_name_index_failure(tmp_path, monkeypatch):
     records = plugin.store.read_day(SCOPE_GROUP, DAY)
     assert [item["text"] for item in records] == ["仍要归档"]
     assert records[0]["group_name"] == "测试群"
+
+
+def test_scope_names_read_is_cached_until_file_signature_changes(tmp_path, monkeypatch):
+    data_dir = tmp_path / "archive-data"
+    messages = data_dir / "messages"
+    messages.mkdir(parents=True)
+    index = ScopeNameIndex(data_dir)
+    assert index.update(SCOPE_GROUP, "测试群") is True
+
+    reads = []
+    real_read_text = Path.read_text
+
+    def spy_read_text(self, *args, **kwargs):
+        if self.name == "scope_names.json":
+            reads.append(self)
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", spy_read_text)
+    # update() 写入后已更新进程内缓存，读取命中缓存不应再读盘。
+    assert query.scope_names(messages) == {SCOPE_GROUP: "测试群"}
+    assert query.scope_name(messages, SCOPE_GROUP) == "测试群"
+    assert reads == []
+
+    # 外部改写文件（大小变化）后按签名失效并重新读取。
+    path = data_dir / "scope_names.json"
+    path.write_text(
+        json.dumps(
+            {SCOPE_GROUP: {"name": "外部改写后的更长群名", "updated_at": ""}},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    assert query.scope_name(messages, SCOPE_GROUP) == "外部改写后的更长群名"
+    assert len(reads) == 1
+    assert query.scope_names(messages) == {SCOPE_GROUP: "外部改写后的更长群名"}
+    assert len(reads) == 1

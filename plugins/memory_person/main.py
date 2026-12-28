@@ -12,8 +12,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
+import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -41,7 +43,13 @@ try:  # AstrBot 以包的形式加载插件
     from .memory.messages import MessageStore, local_day
     from .memory.model import KIND_POINT, WriteInput
     from .memory.scheduler import DigestScheduler
-    from .memory.scope import scope_from_event
+    from .memory.scope import (
+        SCOPE_MODE_CANONICAL,
+        SCOPE_MODE_UMO,
+        is_scope_allowed,
+        resolve_event_scope,
+        scope_from_event,
+    )
     from .memory.search import (
         InvalidArgs,
         MemoryService,
@@ -68,7 +76,13 @@ except ImportError:  # 直接 `import main` 时（单测/离线验证）
     from memory.messages import MessageStore, local_day
     from memory.model import KIND_POINT, WriteInput
     from memory.scheduler import DigestScheduler
-    from memory.scope import scope_from_event
+    from memory.scope import (
+        SCOPE_MODE_CANONICAL,
+        SCOPE_MODE_UMO,
+        is_scope_allowed,
+        resolve_event_scope,
+        scope_from_event,
+    )
     from memory.search import (
         InvalidArgs,
         MemoryService,
@@ -102,6 +116,7 @@ class MemoryPersonPlugin(Star):
         self.runner: DigestRunner | None = None
         self.scheduler: DigestScheduler | None = None
         self.tz = timezone.utc
+        self._setup_lock = threading.RLock()
         self._register_web_apis(context)
 
     # ---------- 管理页 Web API ----------
@@ -143,7 +158,21 @@ class MemoryPersonPlugin(Star):
         return {
             "archive_data_dir": settings.archive_data_dir,
             "scope_map": settings.scope_map,
+            "scope_mode": settings.scope_mode,
         }
+
+    def _scope_mode(self) -> str:
+        settings = self.settings
+        if settings is None:
+            return SCOPE_MODE_CANONICAL
+        return str(getattr(settings, "scope_mode", SCOPE_MODE_CANONICAL) or SCOPE_MODE_CANONICAL)
+
+    def _event_scope(self, event: object) -> str:
+        """按 ``scope_mode`` 从事件解析 scope（默认稳定逻辑键，兼容旧 UMO）。"""
+        mode = self._scope_mode()
+        if mode == SCOPE_MODE_UMO:
+            return scope_from_event(event)
+        return resolve_event_scope(event, mode)
 
     def _store(self) -> MemoryStore:
         if self.service is None:
@@ -203,13 +232,36 @@ class MemoryPersonPlugin(Star):
         return error_response("操作失败，请查看插件日志", status_code=500)
 
     async def _enabled_scopes(self) -> list[str]:
-        try:
-            value = await self.get_kv_data("memory_scopes", [])
-        except Exception:  # noqa: BLE001 - KV 不可用时按全关处理
+        """当前开启的 scope（以 StateStore 为唯一事实源）。
+
+        旧版把开关存在宿主 KV ``memory_scopes``；首次访问管理页时一次性并入
+        ``state.json``（``legacy_kv_migrated`` 防止已关闭的旧键复活）。
+        """
+        state = self.state
+        if state is None:
             return []
-        if not isinstance(value, list):
-            return []
-        return [str(item) for item in value if isinstance(item, str) and item.strip()]
+        if not state.legacy_kv_migrated:
+            legacy: list[str] = []
+            try:
+                value = await self.get_kv_data("memory_scopes", [])
+            except Exception:  # noqa: BLE001 - KV 不可用时按空列表迁移
+                value = []
+            if isinstance(value, list):
+                legacy = [
+                    str(item)
+                    for item in value
+                    if isinstance(item, str) and item.strip()
+                ]
+            try:
+                added = await asyncio.to_thread(state.migrate_legacy_scopes, legacy)
+                if added:
+                    logger.info(
+                        "memory_person: 已从旧 KV memory_scopes 迁移 %s 个开启的 scope",
+                        added,
+                    )
+            except OSError as exc:
+                logger.warning("memory_person: 迁移旧 memory_scopes 失败：%s", exc)
+        return await asyncio.to_thread(state.enabled_scopes)
 
     async def api_scopes(self):
         denied = self._guard(write=False)
@@ -218,7 +270,9 @@ class MemoryPersonPlugin(Star):
         try:
             store = self._store()
             enabled = await self._enabled_scopes()
-            rows = admin.scope_rows(store, enabled, **self._admin_scope_kwargs())
+            rows = await asyncio.to_thread(
+                admin.scope_rows, store, enabled, **self._admin_scope_kwargs()
+            )
         except Exception as exc:  # noqa: BLE001
             return self._api_error(exc)
         settings = self.settings
@@ -240,15 +294,29 @@ class MemoryPersonPlugin(Star):
         try:
             payload = await self._payload()
             scope = admin.validate_scope(str(payload.get("scope", "")))
-            enabled = await self._enabled_scopes()
-            names = admin.enabled_scope_set(enabled)
-            if self._as_bool(payload.get("enabled")):
-                names.add(scope)
-            else:
-                names.discard(scope)
-            await self.put_kv_data("memory_scopes", sorted(names))
+            state = self.state
+            if state is None:
+                raise RuntimeError("记忆插件未初始化")
+            # 首次写操作前先完成旧 KV memory_scopes 的一次性迁移。
+            await self._enabled_scopes()
+            enabled_flag = self._as_bool(payload.get("enabled"))
+            await asyncio.to_thread(
+                state.set_enabled,
+                scope,
+                enabled_flag,
+                source="admin",
+                note="管理页开关",
+            )
+            names = await asyncio.to_thread(state.enabled_scopes)
+            # 兼容旧版本：仍把最新开启列表镜像回 KV（失败只告警，以 state 为准）。
+            try:
+                await self.put_kv_data("memory_scopes", sorted(names))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("memory_person: 同步 memory_scopes 到 KV 失败：%s", exc)
             store = self._store()
-            rows = admin.scope_rows(store, sorted(names), **self._admin_scope_kwargs())
+            rows = await asyncio.to_thread(
+                admin.scope_rows, store, sorted(names), **self._admin_scope_kwargs()
+            )
         except Exception as exc:  # noqa: BLE001
             return self._api_error(exc)
         return json_response({"ok": True, "scopes": rows})
@@ -265,7 +333,8 @@ class MemoryPersonPlugin(Star):
                 request.query.get("offset", ""),
                 settings.page_size if settings else admin.DEFAULT_PAGE_SIZE,
             )
-            result = admin.list_entries(
+            result = await asyncio.to_thread(
+                admin.list_entries,
                 store,
                 request.query.get("scope", ""),
                 query=request.query.get("q", ""),
@@ -283,7 +352,8 @@ class MemoryPersonPlugin(Star):
         if denied is not None:
             return denied
         try:
-            result = admin.entry_detail(
+            result = await asyncio.to_thread(
+                admin.entry_detail,
                 self._store(),
                 request.query.get("scope", ""),
                 request.query.get("id", ""),
@@ -297,7 +367,8 @@ class MemoryPersonPlugin(Star):
         if denied is not None:
             return denied
         try:
-            result = admin.revisions(
+            result = await asyncio.to_thread(
+                admin.revisions,
                 self._store(),
                 request.query.get("scope", ""),
                 request.query.get("id", ""),
@@ -317,7 +388,9 @@ class MemoryPersonPlugin(Star):
             store = self._store()
             scope_options = self._admin_scope_kwargs()
             if request.query.get("catalog", "") == "1":
-                result = admin.graph_catalog(store, **scope_options)
+                result = await asyncio.to_thread(
+                    admin.graph_catalog, store, **scope_options
+                )
             else:
                 overview_raw = str(request.query.get("overview", "")).strip().lower()
                 limit_raw = request.query.get("limit", "")
@@ -327,7 +400,8 @@ class MemoryPersonPlugin(Star):
                         limit = int(limit_raw)
                     except (TypeError, ValueError):
                         limit = None
-                result = admin.graph_payload(
+                result = await asyncio.to_thread(
+                    admin.graph_payload,
                     store,
                     request.query.get("scope", ""),
                     overview=overview_raw in ("1", "true", "yes"),
@@ -344,7 +418,8 @@ class MemoryPersonPlugin(Star):
             return denied
         try:
             payload = await self._payload()
-            result = admin.edit_entry(
+            result = await asyncio.to_thread(
+                admin.edit_entry,
                 self._store(),
                 str(payload.get("scope", "")),
                 str(payload.get("id", "")),
@@ -360,7 +435,8 @@ class MemoryPersonPlugin(Star):
             return denied
         try:
             payload = await self._payload()
-            result = admin.archive_entry(
+            result = await asyncio.to_thread(
+                admin.archive_entry,
                 self._store(),
                 str(payload.get("scope", "")),
                 str(payload.get("id", "")),
@@ -376,7 +452,8 @@ class MemoryPersonPlugin(Star):
             return denied
         try:
             payload = await self._payload()
-            result = admin.delete_entry(
+            result = await asyncio.to_thread(
+                admin.delete_entry,
                 self._store(),
                 str(payload.get("scope", "")),
                 str(payload.get("id", "")),
@@ -391,7 +468,8 @@ class MemoryPersonPlugin(Star):
             return denied
         try:
             payload = await self._payload()
-            result = admin.restore_entry(
+            result = await asyncio.to_thread(
+                admin.restore_entry,
                 self._store(),
                 str(payload.get("scope", "")),
                 str(payload.get("id", "")),
@@ -407,7 +485,8 @@ class MemoryPersonPlugin(Star):
             return denied
         try:
             payload = await self._payload()
-            result = admin.merge_entries(
+            result = await asyncio.to_thread(
+                admin.merge_entries,
                 self._store(),
                 str(payload.get("scope", "")),
                 str(payload.get("from", "")),
@@ -425,7 +504,8 @@ class MemoryPersonPlugin(Star):
             return denied
         try:
             payload = await self._payload()
-            result = admin.review_entry(
+            result = await asyncio.to_thread(
+                admin.review_entry,
                 self._store(),
                 str(payload.get("scope", "")),
                 str(payload.get("id", "")),
@@ -442,7 +522,8 @@ class MemoryPersonPlugin(Star):
             return denied
         try:
             payload = await self._payload()
-            result = admin.link_entry(
+            result = await asyncio.to_thread(
+                admin.link_entry,
                 self._store(),
                 str(payload.get("scope", "")),
                 str(payload.get("id", "")),
@@ -456,7 +537,7 @@ class MemoryPersonPlugin(Star):
     # ---------- 生命周期 ----------
 
     async def initialize(self) -> None:
-        self._setup()
+        await asyncio.to_thread(self._setup)
         if self.scheduler is not None:
             await self.scheduler.start()
 
@@ -471,6 +552,12 @@ class MemoryPersonPlugin(Star):
         self.settings = None
 
     def _setup(self) -> None:
+        with self._setup_lock:
+            self._setup_locked()
+
+    def _setup_locked(self) -> None:
+        if self.service is not None:
+            return
         try:
             data_dir = StarTools.get_data_dir(PLUGIN_NAME)
         except Exception as exc:  # noqa: BLE001 - 数据目录不可用时必须降级而不是崩插件
@@ -508,6 +595,22 @@ class MemoryPersonPlugin(Star):
             self.setup_error = f"读取记忆库失败：{exc}"
             logger.error("memory_person: %s", self.setup_error)
             return
+        if settings.scope_mode != SCOPE_MODE_UMO:
+            try:
+                report = store.migrate_all_aliases()
+                if report["copied"] or report["revisions"] or report["extract"]:
+                    logger.info(
+                        "memory_person: 已把旧 scope 幂等迁移到稳定逻辑键（%s 个 scope，"
+                        "复制条目 %s、修订 %s、天标记 %s，跳过已存在 %s）",
+                        report["scopes"],
+                        report["copied"],
+                        report["revisions"],
+                        report["extract"],
+                        report["skipped"],
+                    )
+            except OSError as exc:
+                # 迁移失败不影响读取：store/messages 会按等价旧 scope 回退读取。
+                logger.error("memory_person: 旧 scope 迁移失败（仍可回退读取）：%s", exc)
         self.service = MemoryService(
             store,
             max_results=settings.max_results,
@@ -519,14 +622,25 @@ class MemoryPersonPlugin(Star):
             settings.messages_root,
             fallbacks=settings.messages_fallback_dirs,
         )
+        # 摘要开关统一由 StateStore 管理：即使关闭自动摘要，管理页开关与工具/
+        # 引导语也要读同一份状态，否则关掉 scope 后工具和引导仍然生效。
+        normalizer = (
+            (lambda value: str(value or "").strip())
+            if settings.scope_mode == SCOPE_MODE_UMO
+            else None
+        )
+        state = StateStore(
+            settings.state_file,
+            settings.scope_enabled,
+            scope_normalizer=normalizer,
+        )
+        added = state.bootstrap(store.logical_scopes(settings.scope_mode))
+        if added:
+            logger.info(
+                "memory_person: 已导入会话首次启用每日摘要（%s 个 scope）", added
+            )
+        self.state = state
         if settings.digest_enabled:
-            state = StateStore(settings.state_file, settings.scope_enabled)
-            added = state.bootstrap(store.scopes())
-            if added:
-                logger.info(
-                    "memory_person: 已导入会话首次启用每日摘要（%s 个 scope）", added
-                )
-            self.state = state
             self.runner = DigestRunner(
                 store,
                 self.messages,
@@ -572,7 +686,7 @@ class MemoryPersonPlugin(Star):
         if not scope:
             return False
         allowed = getattr(settings, "allowed_scopes", []) or []
-        if allowed and scope not in allowed:
+        if not is_scope_allowed(scope, allowed):
             return False
         if scope.startswith("legacy:"):
             return True
@@ -605,7 +719,7 @@ class MemoryPersonPlugin(Star):
             settings = self.settings
             if settings is None or not settings.remember_enabled:
                 return _tool_error("memory_remember 已在插件配置中关闭")
-            scope = scope_from_event(event)
+            scope = self._event_scope(event)
             if not scope:
                 return _tool_error("无法从当前会话解析记忆作用域")
             if not self._scope_active(scope):
@@ -619,21 +733,24 @@ class MemoryPersonPlugin(Star):
             subject = (name or "").strip()[:80] or (summary or body).strip()[:80]
             headline = (summary or body).strip().replace("\n", " ")[:300]
             day = local_day(datetime.now(timezone.utc), self.tz)
-            entity_id = service.store.lookup_name(scope, entry_type, subject)
-            entry = service.store.write_memory(
-                scope,
-                WriteInput(
-                    id=stable_point_id(day, scope, body),
-                    kind=KIND_POINT,
-                    type=entry_type,
-                    name=subject,
-                    summary=headline,
-                    content=body,
-                    entity_ids=[entity_id] if entity_id else [],
-                    author="会话内手动记忆",
-                    source="remember",
-                ),
+            data = WriteInput(
+                id=stable_point_id(day, scope, body),
+                kind=KIND_POINT,
+                type=entry_type,
+                name=subject,
+                summary=headline,
+                content=body,
+                author="会话内手动记忆",
+                source="remember",
             )
+
+            def _write():
+                entity_id = service.store.lookup_name(scope, entry_type, subject)
+                if entity_id:
+                    data.entity_ids = [entity_id]
+                return service.store.write_memory(scope, data)
+
+            entry = await asyncio.to_thread(_write)
             return json.dumps({"ok": True, "id": entry.id}, ensure_ascii=False)
         except (InvalidArgs, ScopeNotAllowed) as exc:
             return _tool_error(str(exc))
@@ -662,12 +779,12 @@ class MemoryPersonPlugin(Star):
         """
         try:
             service = self._ensure_service()
-            scope = scope_from_event(event)
+            scope = self._event_scope(event)
             if not self._scope_active(scope):
                 return _tool_error("当前会话未启用记忆")
             if not (query or "").strip():
                 return _tool_error("请提供具体关键词")
-            result = service.search(scope, query, limit)
+            result = await asyncio.to_thread(service.search, scope, query, limit)
             return result.to_json()
         except (InvalidArgs, ScopeNotAllowed) as exc:
             return _tool_error(str(exc))
@@ -686,10 +803,10 @@ class MemoryPersonPlugin(Star):
         """
         try:
             service = self._ensure_service()
-            scope = scope_from_event(event)
+            scope = self._event_scope(event)
             if not self._scope_active(scope):
                 return _tool_error("当前会话未启用记忆")
-            payload = service.open(scope, id)
+            payload = await asyncio.to_thread(service.open, scope, id)
             if payload is None:
                 return _tool_error("未找到该记忆（或已归档/已合并）")
             return json.dumps(payload, ensure_ascii=False)
@@ -753,11 +870,11 @@ class MemoryPersonPlugin(Star):
         """撤销最近一次合并/去重：/memory_undo（恢复最近一份备份）"""
         try:
             service = self._ensure_service()
-            backups = list_backups(service.store.root)
+            backups = await asyncio.to_thread(list_backups, service.store.root)
             if not backups:
                 yield event.plain_result("没有可撤销的备份")
                 return
-            restored = undo_latest(service.store)
+            restored = await asyncio.to_thread(undo_latest, service.store)
             yield event.plain_result(
                 "已恢复最近一份备份（{}）：{}".format(
                     backups[-1].name, "、".join(restored) or "没有 scope 被恢复"
@@ -786,7 +903,7 @@ class MemoryPersonPlugin(Star):
         settings = self.settings
         if settings is None or not settings.enabled:
             return
-        scope = scope_from_event(event)
+        scope = self._event_scope(event)
         if not scope or not self._scope_active(scope):
             return
         try:
@@ -806,9 +923,13 @@ class MemoryPersonPlugin(Star):
             service = self._ensure_service()
             query = str(getattr(event, "message_str", "") or "").strip()
             if query:
-                entries = service.search_entries(scope, fit_query(query), count)
+                entries = await asyncio.to_thread(
+                    service.search_entries, scope, fit_query(query), count
+                )
             else:
-                entries = service.recent_entries(scope, count)
+                entries = await asyncio.to_thread(
+                    service.recent_entries, scope, count
+                )
             text = render_injection(
                 entries, int(getattr(settings, "inject_budget_chars", 800) or 0)
             )

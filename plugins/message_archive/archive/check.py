@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from .records import visible_attachments
 from .store import decode_scope
 
 _DAY_SUFFIX = ".jsonl"
@@ -142,7 +143,7 @@ def check_consistency(data_root: str | Path) -> dict[str, Any]:
                         )
                         continue
                     records += 1
-                    items = record.get("attachments")
+                    items = visible_attachments(record)
                     if not isinstance(items, list):
                         continue
                     for index, attachment in enumerate(items):

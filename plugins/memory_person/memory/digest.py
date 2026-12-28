@@ -432,6 +432,37 @@ def join_content(base: str, extra: str) -> str:
     return (base + "\n\n" + extra)[:4000]
 
 
+def _absorb_existing(target: DigestEntity, other: DigestEntity) -> None:
+    """把被合并实体携带的 existing 与 merged_ids 一并吸收，避免丢合并关系。"""
+    for existing in other.existing:
+        if not any(kept.id == existing.id for kept in target.existing):
+            target.existing.append(existing)
+    for merged_id in other.merged_ids:
+        if merged_id and merged_id != target.resolved_id:
+            target.merged_ids = add_unique(target.merged_ids, merged_id)
+    if other.resolved_id and other.resolved_id != target.resolved_id:
+        if not target.resolved_id:
+            target.resolved_id = other.resolved_id
+        else:
+            target.merged_ids = add_unique(target.merged_ids, other.resolved_id)
+    target.merged_ids = [
+        item for item in target.merged_ids if item and item != target.resolved_id
+    ]
+
+
+def absorb_entity(base: DigestEntity, other: DigestEntity) -> None:
+    """把 ``other`` 合并进 ``base``（同日事件去重使用，保留 existing/merged_ids）。"""
+    base.aliases = merge_list(base.aliases, [other.name] + list(other.aliases))
+    base.participants = merge_list(base.participants, other.participants)
+    base.tags = merge_list(base.tags, other.tags)
+    base.keys = merge_list(base.keys, other.keys)
+    base.facts += other.facts
+    if len(other.content) > len(base.content):
+        base.content = other.content
+    _absorb_existing(base, other)
+    base.aliases = remove_string(base.aliases, base.name)
+
+
 def combine_entities(members: list[DigestEntity]) -> DigestEntity:
     base = members[0]
     for item in members[1:]:
@@ -464,18 +495,22 @@ def combine_entities(members: list[DigestEntity]) -> DigestEntity:
         out.participants = merge_list(out.participants, item.participants)
         out.tags = merge_list(out.tags, item.tags)
         out.keys = merge_list(out.keys, item.keys)
-        if not resolved and item.resolved_id:
-            resolved = item.resolved_id
         out.facts += item.facts
         out.content = join_content(out.content, item.content)
         for existing in item.existing:
-            if not any(
-                kept.id == existing.id and kept.id for kept in out.existing
-            ):
+            if not any(kept.id == existing.id for kept in out.existing):
                 out.existing.append(existing)
-        if item.resolved_id and item.resolved_id != resolved:
+        for merged_id in item.merged_ids:
+            if merged_id and merged_id != resolved:
+                out.merged_ids = add_unique(out.merged_ids, merged_id)
+        if not resolved and item.resolved_id:
+            resolved = item.resolved_id
+        elif item.resolved_id and item.resolved_id != resolved:
             out.merged_ids = add_unique(out.merged_ids, item.resolved_id)
     out.resolved_id = resolved
+    out.merged_ids = [
+        item for item in out.merged_ids if item and item != out.resolved_id
+    ]
     out.aliases = remove_string(out.aliases, out.name)
     return out
 
@@ -611,10 +646,10 @@ class DigestRunner:
         results: list[dict[str, Any]] = []
         if not getattr(self.settings, "digest_enabled", True):
             return results
-        for scope in self.enabled_scopes():
-            if not force and self.store.extracted(scope, day):
+        for scope in await asyncio.to_thread(self.enabled_scopes):
+            if not force and await asyncio.to_thread(self.store.extracted, scope, day):
                 continue
-            if not self.messages.has_messages(scope, day):
+            if not await asyncio.to_thread(self.messages.has_messages, scope, day):
                 continue
             async with self._lock(scope):
                 try:
@@ -653,13 +688,13 @@ class DigestRunner:
     async def run_scope(self, scope: str, day: date, *, force: bool = False) -> dict[str, Any]:
         if scope.startswith("legacy:"):
             return {"scope": scope, "day": day.isoformat(), "status": "skipped", "reason": "legacy"}
-        if not force and self.store.extracted(scope, day):
+        if not force and await asyncio.to_thread(self.store.extracted, scope, day):
             return {"scope": scope, "day": day.isoformat(), "status": "skipped"}
-        records = self.messages.read_day(scope, day)
+        records = await asyncio.to_thread(self.messages.read_day, scope, day)
         if not records:
             return {"scope": scope, "day": day.isoformat(), "status": "no_messages"}
 
-        archives = self.store.archives(scope)
+        archives = await asyncio.to_thread(self.store.archives, scope)
         facts, extraction_ok = await extract_day(
             self.llm,
             scope,
@@ -681,7 +716,7 @@ class DigestRunner:
             fact for fact in processed if fact.content or fact.summary
         ]
         if not points:
-            self.store.mark_extracted(scope, day)
+            await asyncio.to_thread(self.store.mark_extracted, scope, day)
             return {
                 "scope": scope,
                 "day": day.isoformat(),
@@ -706,7 +741,8 @@ class DigestRunner:
         for entity in entities:
             entity_id = entity.resolved_id.strip() or new_id()
             try:
-                entry = self.store.write_memory(
+                entry = await asyncio.to_thread(
+                    self.store.write_memory,
                     scope,
                     WriteInput(
                         id=entity_id,
@@ -749,7 +785,9 @@ class DigestRunner:
                 if not absorbed_id or absorbed_id == entry.id:
                     continue
                 try:
-                    self.store.merge(scope, absorbed_id, entry.id, "同日重复档案合并")
+                    await asyncio.to_thread(
+                        self.store.merge, scope, absorbed_id, entry.id, "同日重复档案合并"
+                    )
                 except Exception as exc:  # noqa: BLE001
                     self.logger.warning(
                         "memory digest merge absorbed failed scope=%s id=%s into=%s error=%s",
@@ -777,15 +815,20 @@ class DigestRunner:
             if is_strong_key(fact.subject_id):
                 point_keys.append(fact.subject_id.strip())
             if not entity_ids and point_keys:
-                found = self.store.lookup_entity(scope, point_keys)
+                found = await asyncio.to_thread(
+                    self.store.lookup_entity, scope, point_keys
+                )
                 if found:
                     entity_ids.append(found)
             for related in fact.related:
-                related_id = self._related_archive_id(scope, links, fact, related)
+                related_id = await self._related_archive_id(
+                    scope, links, fact, related
+                )
                 if related_id and related_id not in entity_ids:
                     entity_ids.append(related_id)
             try:
-                self.store.write_memory(
+                await asyncio.to_thread(
+                    self.store.write_memory,
                     scope,
                     WriteInput(
                         id=fact.point_id(day, scope),
@@ -823,7 +866,7 @@ class DigestRunner:
                     timeout=DIGEST_CONSOLIDATE_BUDGET,
                     logger=self.logger,
                 )
-            self.store.mark_extracted(scope, day)
+            await asyncio.to_thread(self.store.mark_extracted, scope, day)
 
         return {
             "scope": scope,
@@ -1040,23 +1083,8 @@ class DigestRunner:
             if events:
                 base = valid[0]
                 for index in valid[1:]:
-                    entities[base].aliases = merge_list(
-                        entities[base].aliases,
-                        [entities[index].name] + list(entities[index].aliases),
-                    )
-                    entities[base].participants = merge_list(
-                        entities[base].participants, entities[index].participants
-                    )
-                    entities[base].tags = merge_list(
-                        entities[base].tags, entities[index].tags
-                    )
-                    entities[base].facts += entities[index].facts
-                    if len(entities[index].content) > len(entities[base].content):
-                        entities[base].content = entities[index].content
+                    absorb_entity(entities[base], entities[index])
                     merged.add(index)
-                entities[base].aliases = remove_string(
-                    entities[base].aliases, entities[base].name
-                )
                 continue
             entities[valid[0]] = combine_entities([entities[index] for index in valid])
             for index in valid[1:]:
@@ -1072,10 +1100,12 @@ class DigestRunner:
         if not getattr(self.settings, "dedupe_enabled", True):
             return results
         threshold = float(getattr(self.settings, "auto_merge_score", 0.9) or 0.9)
-        keep = int(getattr(self.settings, "backup_keep", 10) or 10)
-        for scope in self.enabled_scopes():
+        raw_keep = getattr(self.settings, "backup_keep", 10)
+        keep = 10 if raw_keep is None else int(raw_keep)
+        for scope in await asyncio.to_thread(self.enabled_scopes):
             async with self._lock(scope):
-                merged = auto_merge_scope(
+                merged = await asyncio.to_thread(
+                    auto_merge_scope,
                     self.store,
                     scope,
                     auto_merge_score=threshold,
@@ -1091,7 +1121,7 @@ class DigestRunner:
         from .review import run_review_scope
 
         results: list[dict[str, Any]] = []
-        for scope in self.enabled_scopes():
+        for scope in await asyncio.to_thread(self.enabled_scopes):
             async with self._lock(scope):
                 result = await run_review_scope(
                     self.llm,
@@ -1099,12 +1129,13 @@ class DigestRunner:
                     scope,
                     timeout=DIGEST_CONSOLIDATE_BUDGET,
                     logger=self.logger,
+                    messages=self.messages,
                 )
             if result.get("reviewed") or result.get("flagged"):
                 results.append(result)
         return results
 
-    def _related_archive_id(
+    async def _related_archive_id(
         self,
         scope: str,
         links: dict[str, str],
@@ -1122,7 +1153,14 @@ class DigestRunner:
             return found
         subject_id = (related.get("subject_id") or "").strip()
         if entry_type == "person" and is_strong_key(subject_id):
-            lookup = self.store.lookup_entity(scope, [subject_id])
+            lookup = await asyncio.to_thread(
+                self.store.lookup_entity, scope, [subject_id]
+            )
             if lookup:
                 return lookup
-        return self.store.lookup_name(scope, entry_type, name) or ""
+        return (
+            await asyncio.to_thread(
+                self.store.lookup_name, scope, entry_type, name
+            )
+            or ""
+        )

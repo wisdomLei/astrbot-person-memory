@@ -24,6 +24,12 @@ MAX_UPDATED_AT_CHARS = 64
 
 _LOCK_GUARD = threading.Lock()
 _PATH_LOCKS: dict[str, threading.Lock] = {}
+_CACHE_LOCK = threading.Lock()
+# 进程内缓存：resolved path -> ((mtime_ns, size), entries)。按文件签名失效，
+# 避免每条消息都重读/解析 scope_names.json；写入后直接更新缓存。
+_ENTRIES_CACHE: dict[
+    str, tuple[tuple[int, int], dict[str, dict[str, str]]]
+] = {}
 
 
 def scope_names_path(data_dir: str | Path) -> Path:
@@ -63,8 +69,23 @@ def _lock_for(path: Path) -> threading.Lock:
         return lock
 
 
-def _read_entries(path: Path) -> dict[str, dict[str, str]]:
-    """读取完整索引条目；坏文件/坏条目跳过而不抛异常。"""
+def _cache_key(path: Path) -> str:
+    return str(path.resolve(strict=False))
+
+
+def _file_signature(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def _copy_entries(entries: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
+    return {scope: dict(item) for scope, item in entries.items()}
+
+
+def _parse_entries(path: Path) -> dict[str, dict[str, str]]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
@@ -90,6 +111,35 @@ def _read_entries(path: Path) -> dict[str, dict[str, str]]:
         if not name:
             continue
         entries[key] = {"name": name, "updated_at": updated_at}
+    return entries
+
+
+def _remember_entries(path: Path, entries: dict[str, dict[str, str]]) -> None:
+    with _CACHE_LOCK:
+        _ENTRIES_CACHE[_cache_key(path)] = (
+            _file_signature(path),
+            _copy_entries(entries),
+        )
+
+
+def _read_entries(path: Path) -> dict[str, dict[str, str]]:
+    """读取完整索引条目；坏文件/坏条目跳过而不抛异常。
+
+    同一路径按 (mtime_ns, size) 记忆化，文件未变时不再读盘解析。
+    """
+    signature = _file_signature(path)
+    if signature is None:
+        with _CACHE_LOCK:
+            _ENTRIES_CACHE.pop(_cache_key(path), None)
+        return {}
+    key = _cache_key(path)
+    with _CACHE_LOCK:
+        cached = _ENTRIES_CACHE.get(key)
+        if cached is not None and cached[0] == signature:
+            return _copy_entries(cached[1])
+    entries = _parse_entries(path)
+    with _CACHE_LOCK:
+        _ENTRIES_CACHE[key] = (signature, _copy_entries(entries))
     return entries
 
 
@@ -155,6 +205,7 @@ class ScopeNameIndex:
                 return False
             entries[scope_text] = entry
             self._write_atomic(entries)
+            _remember_entries(self.path, entries)
             return True
 
     def _write_atomic(self, entries: dict[str, dict[str, str]]) -> None:

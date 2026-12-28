@@ -94,6 +94,8 @@ def parse_time(raw: str | None) -> datetime | None:
 
 def limit_runes(value: str, limit: int) -> str:
     """按 Unicode 字符数截断，与 Go 的 ``limitRunes`` 行为一致。"""
+    if value is None:
+        return ""
     if limit <= 0:
         return value
     if len(value) <= limit:
@@ -248,15 +250,6 @@ class WriteInput:
 
 # 复核状态机里允许的 review 值。
 REVIEW_STATES = REVIEW_KINDS
-
-
-def limit_runes(value: str, limit: int) -> str:
-    """按 Unicode 字符数截断；与 Go ``limitRunes`` 一致。"""
-    if value is None:
-        return ""
-    if len(value) <= limit:
-        return value
-    return value[:limit]
 
 
 def clean_list(values: Any, max_items: int, max_runes: int) -> list[str]:

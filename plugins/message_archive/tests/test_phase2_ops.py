@@ -1,4 +1,4 @@
-"""forward_records 迁移、一致性校验与保留策略。"""
+"""一致性校验与保留策略（归档不再代管转发索引）。"""
 
 from __future__ import annotations
 
@@ -14,12 +14,10 @@ from types import SimpleNamespace
 from archive_test_helpers import requires_astrbot, load_plugin_main
 
 from archive.check import check_consistency
-from archive.forward_records import migrate_forward_records
 from archive.retention import prune_archive
 from archive.store import MessageArchiveStore
 
 SCOPE = "test_adapter:GroupMessage:123@chatroom"
-OTHER_SCOPE = "test_adapter:FriendMessage:wxid_other"
 
 
 def day_record(message_id: str, day: str, *, attachments=None) -> dict:
@@ -82,92 +80,6 @@ def collect_command(plugin, name: str, event):
         return [item async for item in getattr(plugin, name)(event)]
 
     return asyncio.run(run())
-
-
-# ------------------------------------------------------------ forward_records
-
-
-def test_migrate_forward_records_idempotent_and_non_destructive(tmp_path):
-    legacy = tmp_path / "wechat_golem" / "forward_records"
-    legacy.mkdir(parents=True)
-    scope_hex = SCOPE.encode("utf-8").hex()
-    good = {"version": 1, "scope": SCOPE, "entries": {"a": {"text": "合成转发"}}}
-    (legacy / f"{scope_hex}.json").write_text(json.dumps(good), encoding="utf-8")
-    existing_name = OTHER_SCOPE.encode("utf-8").hex() + ".json"
-    (legacy / existing_name).write_text(
-        json.dumps({"version": 1, "entries": {"old": {}}}), encoding="utf-8"
-    )
-    (legacy / "not-a-scope.json").write_text("{}", encoding="utf-8")
-    (legacy / "zz.json").write_text("{}", encoding="utf-8")
-    bad_hex = "test_adapter:FriendMessage:user_bad".encode("utf-8").hex()
-    (legacy / f"{bad_hex}.json").write_text("{broken", encoding="utf-8")
-    (legacy / ("ab" * 4 + ".json")).write_text("[]", encoding="utf-8")
-    (legacy / "readme.txt").write_text("ignore", encoding="utf-8")
-
-    target = tmp_path / "message_archive" / "forward_records"
-    target.mkdir(parents=True)
-    (target / existing_name).write_text(
-        json.dumps({"version": 1, "entries": {"new": {}}}), encoding="utf-8"
-    )
-
-    report = migrate_forward_records(
-        target, wechat_plugin_data=tmp_path / "wechat_golem"
-    )
-    assert report.copied == 1
-    assert report.skipped_existing == 1
-    assert report.skipped_bad == 4
-    assert report.failed == 0
-    assert json.loads((target / f"{scope_hex}.json").read_text(encoding="utf-8")) == good
-    # 已存在目标不被覆盖。
-    assert json.loads((target / existing_name).read_text(encoding="utf-8"))["entries"] == {
-        "new": {}
-    }
-    # 非法文件名（非 hex 或坏 JSON）不进入目标。
-    assert not (target / "not-a-scope.json").exists()
-    assert not (target / f"{bad_hex}.json").exists()
-    # 源文件保留。
-    assert (legacy / f"{scope_hex}.json").is_file()
-
-    again = migrate_forward_records(
-        target, source_roots=[legacy], logger=None
-    )
-    assert again.copied == 0
-    assert again.skipped_existing >= 2
-
-
-def test_migrate_forward_records_supports_wechat_nested_layout_and_empty(tmp_path):
-    target = tmp_path / "target"
-    report = migrate_forward_records(target, wechat_plugin_data=tmp_path / "missing")
-    assert report.copied == 0 and report.skipped_bad == 0
-
-    nested = tmp_path / "wechat_golem" / "wechat_golem" / "forward_records"
-    nested.mkdir(parents=True)
-    name = SCOPE.encode("utf-8").hex() + ".json"
-    (nested / name).write_text(json.dumps({"entries": {}}), encoding="utf-8")
-    report = migrate_forward_records(target, wechat_plugin_data=tmp_path / "wechat_golem")
-    assert report.copied == 1
-    assert (target / name).is_file()
-
-
-@requires_astrbot
-def test_initialize_migrates_forward_records_from_wechat_plugin_data(tmp_path, monkeypatch):
-    main = load_plugin_main()
-
-    legacy = tmp_path / "wechat_golem" / "forward_records"
-    legacy.mkdir(parents=True)
-    name = SCOPE.encode("utf-8").hex() + ".json"
-    (legacy / name).write_text(json.dumps({"entries": {}}), encoding="utf-8")
-    monkeypatch.setattr(
-        main.StarTools, "get_data_dir", staticmethod(lambda plugin: tmp_path / plugin)
-    )
-    plugin = main.MessageArchivePlugin(SimpleNamespace(), {})
-    asyncio.run(plugin.initialize())
-    target = tmp_path / "message_archive" / "forward_records" / name
-    assert target.is_file()
-    assert (legacy / name).is_file()
-    stats = collect_command(plugin, "archive_status", command_event())
-    assert any("转发索引：文件 1 个" in line for line in stats)
-    asyncio.run(plugin.terminate())
 
 
 # ------------------------------------------------------------ check_consistency
@@ -305,11 +217,11 @@ def test_prune_apply_deletes_old_messages_and_only_unreferenced_old_media(tmp_pa
     set_mtime(Path(orphan_new["archive_path"]), now)
     set_mtime(Path(new_file), now)
     set_mtime(old_file, old_moment)
-    forward_dir = root / "forward_records"
-    forward_dir.mkdir(parents=True)
-    forward_file = forward_dir / "keep.json"
-    forward_file.write_text("{}", encoding="utf-8")
-    set_mtime(forward_file, old_moment)
+    other_dir = root / "other_index"
+    other_dir.mkdir(parents=True)
+    other_file = other_dir / "keep.json"
+    other_file.write_text("{}", encoding="utf-8")
+    set_mtime(other_file, old_moment)
     temp_file = root / "media" / ".media-old.tmp"
     temp_file.write_bytes(b"tmp")
     set_mtime(temp_file, old_moment)
@@ -333,8 +245,8 @@ def test_prune_apply_deletes_old_messages_and_only_unreferenced_old_media(tmp_pa
     assert not Path(orphan_old["archive_path"]).exists()
     assert Path(orphan_new["archive_path"]).is_file()
     assert not temp_file.exists()
-    # forward_records 不在清理范围。
-    assert forward_file.is_file()
+    # 归档根目录下的其它目录不在清理范围。
+    assert other_file.is_file()
 
     # 再执行一次：无旧目标，幂等。
     again = prune_archive(root, retention_days=7, dry_run=False, now=now)

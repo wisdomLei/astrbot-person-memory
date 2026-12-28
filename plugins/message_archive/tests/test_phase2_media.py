@@ -292,9 +292,9 @@ def test_plugin_media_disabled_and_config_override(tmp_path, monkeypatch):
     )
     assert plugin.settings.messages_dir == tmp_path / "message_archive" / "custom" / "messages"
     assert plugin.settings.media_dir == tmp_path / "message_archive" / "custom" / "media"
-    assert plugin.settings.forward_records_dir == (
-        tmp_path / "message_archive" / "custom" / "forward_records"
-    )
+    assert not hasattr(plugin.settings, "forward_records_dir")
+    assert plugin.settings.ai_tools_enabled is True
+    assert plugin.settings.ai_tool_cross_scope is False
     assert plugin.settings.media_max_bytes == 1024 * 1024
     assert plugin.settings.retention_days == 30
     assert plugin.settings.retention_auto is True

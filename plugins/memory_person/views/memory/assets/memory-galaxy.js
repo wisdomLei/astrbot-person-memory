@@ -60,6 +60,47 @@
     return fetchJSON("/api/memory/graph?" + params.toString());
   }
 
+  // three.js / 3d-force-graph weigh ~1.4 MB together. They are only needed for
+  // the WebGL view, so galaxy.html no longer includes them statically: 2D
+  // sessions never download or parse them, and 3D loads them on demand.
+  const VENDOR_SCRIPTS = [
+    "./assets/vendor/three.min.js",
+    "./assets/vendor/3d-force-graph.min.js",
+  ];
+  let vendorPromise = null;
+  function vendorReady() {
+    return typeof THREE !== "undefined" && typeof ForceGraph3D === "function";
+  }
+  function loadVendorScripts() {
+    if (vendorReady()) return Promise.resolve(true);
+    if (vendorPromise) return vendorPromise;
+    vendorPromise = new Promise((resolve, reject) => {
+      let index = 0;
+      const next = () => {
+        if (index >= VENDOR_SCRIPTS.length) {
+          if (vendorReady()) resolve(true);
+          else reject(new Error("3D 引擎脚本未就绪"));
+          return;
+        }
+        const src = VENDOR_SCRIPTS[index++];
+        const script = document.createElement("script");
+        script.src = src;
+        script.async = false;
+        script.onload = next;
+        script.onerror = () => {
+          script.remove();
+          reject(new Error("无法加载 " + src));
+        };
+        document.head.appendChild(script);
+      };
+      next();
+    }).catch((error) => {
+      vendorPromise = null;
+      throw error;
+    });
+    return vendorPromise;
+  }
+
   // postForm 对应控制台的表单提交；插件接口接受 JSON（bridge）或表单（回退）。
   async function postForm(action, fields) {
     const target = endpointFor(action);
@@ -90,6 +131,46 @@
   // A merge rewrites points on disk, so a full reload is cheaper to reason
   // about than patching the local graph in place.
   function reloadGraph() { location.reload(); }
+
+  function scopeCacheKey(id, mode) { return id + "|" + mode; }
+
+  // De-duplicate concurrent scope requests and allow boot to start the first
+  // scope fetch while the catalog request is still in flight.
+  function fetchScopePayload(id, mode, opts = {}) {
+    const key = scopeCacheKey(id, mode);
+    if (scopeCache.has(key)) return Promise.resolve(scopeCache.get(key));
+    let pending = scopePending.get(key);
+    if (!pending) {
+      pending = fetchScopeGraph(id, {
+        overview: mode === "overview",
+        limit: opts.limit || state.overviewLimit,
+      });
+      const tracked = pending.then(
+        (payload) => {
+          if (scopePending.get(key) === tracked) scopePending.delete(key);
+          return payload;
+        },
+        (error) => {
+          if (scopePending.get(key) === tracked) scopePending.delete(key);
+          throw error;
+        }
+      );
+      scopePending.set(key, tracked);
+    }
+    return pending;
+  }
+
+  function prefetchScope(id) {
+    if (!id) return;
+    const key = scopeCacheKey(id, "overview");
+    if (scopeCache.has(key) || scopePending.has(key)) return;
+    fetchScopePayload(id, "overview").then((payload) => {
+      if (!scopeCache.has(key)) {
+        scopeCache.set(key, payload);
+        trimScopeCache(key);
+      }
+    }).catch(() => { /* loadScope reports errors */ });
+  }
 
   function archiveId(nodeId) {
     const parts = String(nodeId || "").split("|");
@@ -326,6 +407,7 @@
 
   let catalog = [];
   const scopeCache = new Map();
+  const scopePending = new Map();
   let scopeToken = 0;
   let scopeLoading = null;
 
@@ -388,11 +470,14 @@
   let modalResolve = null;
   let loopHandle = 0;
   let alive = true;
+  let loopActive = false;
   let labelsDirty = true;
   let labelsBuiltAt = 0;
   let labelsSig = "";
+  let lastLabelSigAt = 0;
   let acceptedLabels = [];
   let fullLoadTimer = 0;
+  let reducedMotion = false;
 
   const dust = { stars: [], px: 0, py: 0, tx: 0, ty: 0 };
   const $ = (id) => document.getElementById(id);
@@ -438,6 +523,9 @@
     return (h >>> 0) / 4294967296;
   }
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function prefersReducedMotion() {
+    return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
   function nameOf(n) { return n.name || n.summary || n.id; }
   function typeLabel(t) { return (TYPE_META[t] || TYPE_META.note).label; }
   function typeAngle(type, extra = 0) {
@@ -555,26 +643,43 @@
       p4: cssVar("--p4"), p5: cssVar("--p5"),
     };
   }
+  const colorCache = new Map();
+  const mixCache = new Map();
   function parseColor(value) {
     const s = String(value || "").trim();
+    const hit = colorCache.get(s);
+    if (hit) return hit;
+    let out;
     if (s.startsWith("#")) {
       let hex = s.slice(1);
       if (hex.length === 3) hex = hex.split("").map((c) => c + c).join("");
       const num = parseInt(hex.slice(0, 6), 16);
-      if (!Number.isFinite(num)) return [128, 128, 128];
-      return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+      out = Number.isFinite(num)
+        ? [(num >> 16) & 255, (num >> 8) & 255, num & 255]
+        : [128, 128, 128];
+    } else {
+      const m = s.match(/rgba?\(([^)]+)\)/);
+      if (m) {
+        const parts = m[1].split(/[,\s/]+/).map(Number);
+        out = [parts[0] || 0, parts[1] || 0, parts[2] || 0];
+      } else {
+        out = [128, 128, 128];
+      }
     }
-    const m = s.match(/rgba?\(([^)]+)\)/);
-    if (m) {
-      const parts = m[1].split(/[,\s/]+/).map(Number);
-      return [parts[0] || 0, parts[1] || 0, parts[2] || 0];
-    }
-    return [128, 128, 128];
+    if (colorCache.size > 256) colorCache.clear();
+    colorCache.set(s, out);
+    return out;
   }
   function mix(a, b, t) {
-    const ca = parseColor(a), cb = parseColor(b);
     const f = clamp(t, 0, 1);
-    return `rgb(${Math.round(ca[0] + (cb[0] - ca[0]) * f)},${Math.round(ca[1] + (cb[1] - ca[1]) * f)},${Math.round(ca[2] + (cb[2] - ca[2]) * f)})`;
+    const key = a + "|" + b + "|" + f;
+    const hit = mixCache.get(key);
+    if (hit) return hit;
+    const ca = parseColor(a), cb = parseColor(b);
+    const out = `rgb(${Math.round(ca[0] + (cb[0] - ca[0]) * f)},${Math.round(ca[1] + (cb[1] - ca[1]) * f)},${Math.round(ca[2] + (cb[2] - ca[2]) * f)})`;
+    if (mixCache.size > 512) mixCache.clear();
+    mixCache.set(key, out);
+    return out;
   }
   function lighten(a, t) { return mix(a, "#ffffff", t); }
   function typeColor(type) {
@@ -1346,7 +1451,7 @@
       d.canvas.width = Math.round(width * dpr);
       d.canvas.height = Math.round(height * dpr);
       labelsDirty = true;
-      d.needsRender = true;
+      schedule2DRender();
     }
   }
 
@@ -1374,6 +1479,7 @@
 
   function schedule2DRender() {
     if (twoD) twoD.needsRender = true;
+    wakeLoop();
   }
 
   function animate2DCamera(x, y, scale, ms = 0) {
@@ -1386,7 +1492,7 @@
       d.cam.scale = wantedScale;
       d.camAnim = null;
       labelsDirty = true;
-      d.needsRender = true;
+      schedule2DRender();
       return;
     }
     d.camAnim = {
@@ -1394,7 +1500,7 @@
       ex: x, ey: y, es: wantedScale,
       start: performance.now(), ms,
     };
-    d.needsRender = true;
+    schedule2DRender();
   }
 
   function update2DCameraAnim(now) {
@@ -1408,7 +1514,7 @@
     d.cam.scale = a.ss + (a.es - a.ss) * e;
     labelsDirty = true;
     if (t >= 1) d.camAnim = null;
-    d.needsRender = true;
+    schedule2DRender();
     return true;
   }
 
@@ -1493,7 +1599,7 @@
     if (!d || !scope) return;
     const key = twoDLayoutKey();
     if (!force && scope.__layout2DKey === key) {
-      d.needsRender = true;
+      schedule2DRender();
       labelsDirty = true;
       return;
     }
@@ -1503,7 +1609,7 @@
     seed2DPositions();
     d.simAlpha = 0.9;
     d.simActive = true;
-    d.needsRender = true;
+    schedule2DRender();
     labelsDirty = true;
     for (let i = 0; i < 8; i++) tick2DSimulation();
   }
@@ -1520,20 +1626,20 @@
     }
     for (const n of nodes) { n.__2fx = 0; n.__2fy = 0; }
 
-    if (!partitionActive()) {
-      for (const edge of scope.edges) {
-        if (scope.__prunedEdgeIds && !scope.__prunedEdgeIds.has(edge.id)) continue;
-        const a = nodeById.get(endId(edge.source));
-        const b = nodeById.get(endId(edge.target));
+    const partition = partitionActive();
+    if (!partition) {
+      for (const link of scope.__prunedLinks || []) {
+        const a = link.source, b = link.target;
         if (!a || !b) continue;
         const dx = (b.__2x || 0) - (a.__2x || 0);
         const dy = (b.__2y || 0) - (a.__2y || 0);
-        const dist = Math.hypot(dx, dy) || 0.001;
-        const rest = edge.kind === "relation" ? 112
-          : edge.kind === "layer" ? (edge.layer === 1 ? 108 : 46)
-          : edge.kind === "loose" ? 30 : 24;
-        const strength = edge.kind === "relation" ? 0.034
-          : edge.kind === "layer" ? 0.045 : 0.026;
+        const dist = Math.sqrt(dx * dx + dy * dy) || 0.001;
+        const kind = link.kind;
+        const rest = kind === "relation" ? 112
+          : kind === "layer" ? (link.layer === 1 ? 108 : 46)
+          : kind === "loose" ? 30 : 24;
+        const strength = kind === "relation" ? 0.034
+          : kind === "layer" ? 0.045 : 0.026;
         const pull = ((dist - rest) / dist) * strength * alpha;
         const fx = dx * pull, fy = dy * pull;
         if (a.layer !== 0) { a.__2fx += fx; a.__2fy += fy; }
@@ -1541,7 +1647,6 @@
       }
     }
 
-    const partition = partitionActive();
     for (const n of nodes) {
       if (n.layer === 0) continue;
       const k = partition ? 0.2 * alpha
@@ -1622,12 +1727,12 @@
         n.__2y = clamp(n.__2y, n.__pry0, n.__pry1);
       }
     }
-    d.simAlpha = alpha * (partitionActive() ? 0.9 : 0.93);
+    d.simAlpha = alpha * (partition ? 0.9 : 0.93);
     if (d.simAlpha < 0.015) {
       d.simActive = false;
       d.simAlpha = 0;
     }
-    d.needsRender = true;
+    schedule2DRender();
     labelsDirty = true;
   }
 
@@ -1671,7 +1776,7 @@
     const scale = clamp(Math.min(d.width, d.height) / (outer * 2), 0.32, 2.2);
     animate2DCamera(0, 0, scale, 360);
     labelsDirty = true;
-    d.needsRender = true;
+    schedule2DRender();
   }
 
   function setup2DTimelineLayout() {
@@ -1890,7 +1995,7 @@
       animate2DCamera(0, 0, 0.85, 360);
     }
     labelsDirty = true;
-    d.needsRender = true;
+    schedule2DRender();
   }
 
   function nodeRadiusWorld2D(n) {
@@ -1999,18 +2104,29 @@
   function collectCandidates2D(cx, cy, opts = {}) {
     const d = twoD;
     if (!d || !scope) return [];
+    const camX = d.cam.x, camY = d.cam.y, scale = d.cam.scale;
+    const originX = d.width * 0.5;
+    const originY = twoDCenterY();
     const nodeHits = [];
     const seenNodes = new Set();
     let nearestNode = null;
     let nearestDist = Infinity;
     for (const n of scope.nodes) {
       if (isBlocked(n)) continue;
-      if (!Number.isFinite(n.__2x) || !Number.isFinite(n.__2y)) continue;
-      const p = worldToScreen2D(n.__2x, n.__2y);
-      if (p.x < -80 || p.x > d.width + 80 || p.y < -80 || p.y > d.height + 80) continue;
-      const r = nodeScreenRadius2D(n, d.cam.scale, n.__vis || "normal");
+      const cachedX = n.__sx, cachedY = n.__sy;
+      let px, py;
+      if (Number.isFinite(cachedX) && Number.isFinite(cachedY)) {
+        px = cachedX; py = cachedY;
+      } else {
+        if (!Number.isFinite(n.__2x) || !Number.isFinite(n.__2y)) continue;
+        px = originX + (n.__2x - camX) * scale;
+        py = originY + (n.__2y - camY) * scale;
+      }
+      if (px < -80 || px > d.width + 80 || py < -80 || py > d.height + 80) continue;
+      const r = Number.isFinite(n.__sr) ? n.__sr : nodeScreenRadius2D(n, scale, n.__vis || "normal");
       const hitR = pickRadius2D(n, r, opts);
-      const dist = Math.hypot(p.x - cx, p.y - cy);
+      const dx = px - cx, dy = py - cy;
+      const dist = Math.sqrt(dx * dx + dy * dy);
       if (dist < nearestDist) { nearestDist = dist; nearestNode = n; }
       if (dist <= hitR) {
         nodeHits.push({ kind: "node", node: n, dist });
@@ -2021,10 +2137,15 @@
       for (const item of acceptedLabels) {
         const n = item.node;
         if (!n || seenNodes.has(n.id) || isBlocked(n)) continue;
-        if (!Number.isFinite(n.__2x) || !Number.isFinite(n.__2y)) continue;
-        const p = worldToScreen2D(n.__2x, n.__2y);
-        const anchorX = p.x;
-        const anchorY = p.y - (item.lift || 0);
+        let anchorX, anchorY;
+        if (Number.isFinite(n.__sx) && Number.isFinite(n.__sy)) {
+          anchorX = n.__sx;
+          anchorY = n.__sy - (item.lift || 0);
+        } else {
+          if (!Number.isFinite(n.__2x) || !Number.isFinite(n.__2y)) continue;
+          anchorX = originX + (n.__2x - camX) * scale;
+          anchorY = originY + (n.__2y - camY) * scale - (item.lift || 0);
+        }
         const hw = (item.boxW || 60) / 2 + 4;
         const hh = (item.boxH || 18) / 2 + 4;
         if (Math.abs(cx - anchorX) <= hw && Math.abs(cy - anchorY) <= hh) {
@@ -2040,12 +2161,14 @@
     if (state.clusterMode !== "off" && state.view === "galaxy" && scope.__clusters) {
       for (const [key, cluster] of scope.__clusters) {
         const center = clusterCenter2D(cluster);
-        const p = worldToScreen2D(center.x, center.y);
+        const px = originX + (center.x - camX) * scale;
+        const py = originY + (center.y - camY) * scale;
         const expanded = state.expandedClusters.has(key);
         const worldR = clusterRadiusWorld2D(cluster) * (expanded ? 0.84 : 1);
-        const screenR = Math.min(180, worldR * d.cam.scale);
+        const screenR = Math.min(180, worldR * scale);
         if (screenR < 10) continue;
-        const dist = Math.hypot(p.x - cx, p.y - cy);
+        const dx = px - cx, dy = py - cy;
+        const dist = Math.sqrt(dx * dx + dy * dy);
         if (dist <= Math.max(20, screenR)) {
           clusterHits.push({ kind: "cluster", key, cluster, dist });
         }
@@ -2054,17 +2177,26 @@
     }
 
     const edgeHits = [];
-    for (const e of scope.edges) {
+    for (const e of linksFor2D()) {
       if (e.kind === "layer") continue;
       if (!linkVisibleFor(e)) continue;
-      const a = nodeById.get(endId(e.source));
-      const b = nodeById.get(endId(e.target));
+      const a = e.source, b = e.target;
       if (!a || !b) continue;
-      if (!Number.isFinite(a.__2x) || !Number.isFinite(b.__2x)) continue;
-      const pa = worldToScreen2D(a.__2x, a.__2y);
-      const pb = worldToScreen2D(b.__2x, b.__2y);
-      const dist = distToSegment(cx, cy, pa.x, pa.y, pb.x, pb.y);
-      if (dist <= EDGE_PICK_RADIUS + 1) edgeHits.push({ kind: "edge", edge: e, dist });
+      let pax, pay, pbx, pby;
+      if (Number.isFinite(a.__sx) && Number.isFinite(a.__sy)) { pax = a.__sx; pay = a.__sy; }
+      else {
+        if (!Number.isFinite(a.__2x) || !Number.isFinite(a.__2y)) continue;
+        pax = originX + (a.__2x - camX) * scale;
+        pay = originY + (a.__2y - camY) * scale;
+      }
+      if (Number.isFinite(b.__sx) && Number.isFinite(b.__sy)) { pbx = b.__sx; pby = b.__sy; }
+      else {
+        if (!Number.isFinite(b.__2x) || !Number.isFinite(b.__2y)) continue;
+        pbx = originX + (b.__2x - camX) * scale;
+        pby = originY + (b.__2y - camY) * scale;
+      }
+      const dist = distToSegment(cx, cy, pax, pay, pbx, pby);
+      if (dist <= EDGE_PICK_RADIUS + 1) edgeHits.push({ kind: "edge", edge: e.__edge || e, dist });
     }
     edgeHits.sort((a, b) => a.dist - b.dist);
     if (!nodeHits.length && !clusterHits.length && !edgeHits.length
@@ -2138,7 +2270,7 @@
     d.cam.y = before.y - (localY - twoDCenterY()) / nextScale;
     d.camAnim = null;
     labelsDirty = true;
-    d.needsRender = true;
+    schedule2DRender();
   }
 
   function bind2DEvents(d) {
@@ -2210,7 +2342,7 @@
           d.dragLast = { x: ev.clientX, y: ev.clientY };
           d.camAnim = null;
           labelsDirty = true;
-          d.needsRender = true;
+          schedule2DRender();
           lastPointer = null;
           return;
         }
@@ -2277,6 +2409,7 @@
     if (!d || !scope) return;
     d.needsRender = false;
     sync2DSize();
+    d.needsRender = false;
     const ctx = d.ctx;
     const width = d.width, height = d.height;
     ctx.setTransform(d.dpr, 0, 0, d.dpr, 0, 0);
@@ -2286,28 +2419,29 @@
       draw2DPartitions(ctx);
     }
 
-    const visibleBox = (p) => p.x >= -120 && p.x <= width + 120 && p.y >= -120 && p.y <= height + 120;
+    const camX = d.cam.x, camY = d.cam.y, scale = d.cam.scale;
+    const originX = width * 0.5;
+    const originY = twoDCenterY();
 
     if (state.view === "timeline") {
       const axis = scope.__timelineAxis;
       if (axis && axis.days && axis.days.length) {
-        const a0 = worldToScreen2D(axis.x0, axis.y);
-        const a1 = worldToScreen2D(axis.x1, axis.y);
+        const axisScreenY = originY + (axis.y - camY) * scale;
         ctx.save();
         ctx.strokeStyle = palette.muted;
         ctx.lineWidth = 1;
         ctx.globalAlpha = 0.32;
         ctx.beginPath();
-        ctx.moveTo(a0.x, a0.y);
-        ctx.lineTo(a1.x, a1.y);
+        ctx.moveTo(originX + (axis.x0 - camX) * scale, axisScreenY);
+        ctx.lineTo(originX + (axis.x1 - camX) * scale, axisScreenY);
         ctx.stroke();
         ctx.globalAlpha = 0.5;
         ctx.beginPath();
         for (const day of axis.days) {
-          const p = worldToScreen2D(day.cx, axis.y);
-          if (p.x < -40 || p.x > width + 40) continue;
-          ctx.moveTo(p.x, p.y);
-          ctx.lineTo(p.x, p.y + 6);
+          const px = originX + (day.cx - camX) * scale;
+          if (px < -40 || px > width + 40) continue;
+          ctx.moveTo(px, axisScreenY);
+          ctx.lineTo(px, axisScreenY + 6);
         }
         ctx.stroke();
         ctx.restore();
@@ -2315,35 +2449,43 @@
     }
 
     const anyHover = !!(state.hoverId || state.hoverEdge);
+    const nodeCount = scope.nodes.length;
+    const dense = nodeCount > 1200;
+    const edgeLod = dense && scale < 0.32;
     ctx.save();
     ctx.lineCap = "round";
-    for (const e of scope.edges) {
+    for (const e of linksFor2D()) {
       if (!linkVisibleFor(e)) continue;
-      const a = nodeById.get(endId(e.source));
-      const b = nodeById.get(endId(e.target));
+      const a = e.source, b = e.target;
       if (!a || !b) continue;
-      if (!Number.isFinite(a.__2x) || !Number.isFinite(b.__2x)) continue;
-      const pa = worldToScreen2D(a.__2x, a.__2y);
-      const pb = worldToScreen2D(b.__2x, b.__2y);
-      if (!visibleBox(pa) && !visibleBox(pb)) continue;
+      const ax = a.__2x || 0, ay = a.__2y || 0;
+      const bx = b.__2x || 0, by = b.__2y || 0;
+      if (!Number.isFinite(ax) || !Number.isFinite(bx)
+        || !Number.isFinite(ay) || !Number.isFinite(by)) continue;
+      const pax = originX + (ax - camX) * scale;
+      const pay = originY + (ay - camY) * scale;
+      const pbx = originX + (bx - camX) * scale;
+      const pby = originY + (by - camY) * scale;
       const active = e.id === state.hoverEdge || e.id === state.selectedEdge
         || a.__vis === "hi" || b.__vis === "hi";
-      const ghost = (a.__vis === "ghost" || b.__vis === "ghost" || a.__vis === "dim" || b.__vis === "dim") && !active;
+      if (edgeLod && !active) continue;
+      const ghost = !active
+        && (a.__vis === "ghost" || b.__vis === "ghost" || a.__vis === "dim" || b.__vis === "dim");
       ctx.strokeStyle = active ? palette.accent : (ghost ? mix(palette.muted, palette.bg0, 0.76) : linkColorFor(e));
       ctx.globalAlpha = active ? 0.85 : (ghost ? 0.16 : (anyHover ? 0.6 : 0.5));
-      ctx.lineWidth = Math.max(0.5, Math.min(3, linkWidthFor(e) * clamp(d.cam.scale * 0.85, 0.6, 1.8)));
-      const dx = pb.x - pa.x, dy = pb.y - pa.y;
-      const len = Math.hypot(dx, dy);
-      const ra = nodeScreenRadius2D(a, d.cam.scale, a.__vis || "normal");
-      const rb = nodeScreenRadius2D(b, d.cam.scale, b.__vis || "normal");
+      ctx.lineWidth = Math.max(0.5, Math.min(3, linkWidthFor(e) * clamp(scale * 0.85, 0.6, 1.8)));
+      const dx = pbx - pax, dy = pby - pay;
+      const len = Math.sqrt(dx * dx + dy * dy);
+      const ra = nodeScreenRadius2D(a, scale, a.__vis || "normal");
+      const rb = nodeScreenRadius2D(b, scale, b.__vis || "normal");
       ctx.beginPath();
       if (len > ra + rb + 1) {
         const ux = dx / len, uy = dy / len;
-        ctx.moveTo(pa.x + ux * ra, pa.y + uy * ra);
-        ctx.lineTo(pb.x - ux * rb, pb.y - uy * rb);
+        ctx.moveTo(pax + ux * ra, pay + uy * ra);
+        ctx.lineTo(pbx - ux * rb, pby - uy * rb);
       } else {
-        ctx.moveTo(pa.x, pa.y);
-        ctx.lineTo(pb.x, pb.y);
+        ctx.moveTo(pax, pay);
+        ctx.lineTo(pbx, pby);
       }
       ctx.stroke();
     }
@@ -2353,15 +2495,17 @@
       ctx.save();
       for (const [key, cluster] of scope.__clusters) {
         const center = clusterCenter2D(cluster);
-        const p = worldToScreen2D(center.x, center.y);
+        const px = originX + (center.x - camX) * scale;
+        const py = originY + (center.y - camY) * scale;
         const expanded = state.expandedClusters.has(key);
-        const r = clusterRadiusWorld2D(cluster) * (expanded ? 0.84 : 1) * d.cam.scale;
-        if (r < 4 || !visibleBox(p)) continue;
+        const r = clusterRadiusWorld2D(cluster) * (expanded ? 0.84 : 1) * scale;
+        if (r < 4) continue;
+        if (px < -120 || px > width + 120 || py < -120 || py > height + 120) continue;
         const color = typeColor(cluster.type);
         ctx.globalAlpha = expanded ? 0.06 : 0.16;
         ctx.fillStyle = color;
         ctx.beginPath();
-        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+        ctx.arc(px, py, r, 0, Math.PI * 2);
         ctx.fill();
         ctx.globalAlpha = expanded ? 0.22 : 0.5;
         ctx.strokeStyle = color;
@@ -2373,15 +2517,22 @@
       ctx.restore();
     }
 
+    const haloLod = dense && scale < 0.5;
     const nodes = scope.nodes;
     for (const n of nodes) {
-      if (isBlocked(n)) continue;
-      if (!Number.isFinite(n.__2x) || !Number.isFinite(n.__2y)) continue;
-      const p = worldToScreen2D(n.__2x, n.__2y);
-      if (!visibleBox(p)) continue;
+      if (isBlocked(n)) { n.__sx = NaN; continue; }
+      const wx = n.__2x, wy = n.__2y;
+      if (!Number.isFinite(wx) || !Number.isFinite(wy)) { n.__sx = NaN; continue; }
+      const px = originX + (wx - camX) * scale;
+      const py = originY + (wy - camY) * scale;
+      if (px < -120 || px > width + 120 || py < -120 || py > height + 120) {
+        n.__sx = NaN;
+        continue;
+      }
       const vis = n.__vis || "normal";
       const color = nodeColor2D(n);
-      const r = nodeScreenRadius2D(n, d.cam.scale, vis);
+      const r = nodeScreenRadius2D(n, scale, vis);
+      n.__sx = px; n.__sy = py; n.__sr = r;
       if (r < 0.45) continue;
       const alpha = vis === "ghost" ? 0.18 : vis === "dim" ? 0.42 : 0.92;
       ctx.globalAlpha = alpha;
@@ -2393,29 +2544,29 @@
       if (n.layer === 0) {
         ctx.fillStyle = palette.accent;
         ctx.beginPath();
-        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+        ctx.arc(px, py, r, 0, Math.PI * 2);
         ctx.fill();
         ctx.globalAlpha = alpha * 0.55;
         ctx.strokeStyle = palette.accent2;
         ctx.lineWidth = 1.4;
         ctx.beginPath();
-        ctx.arc(p.x, p.y, r * 1.75, 0, Math.PI * 2);
+        ctx.arc(px, py, r * 1.75, 0, Math.PI * 2);
         ctx.stroke();
       } else if (n.layer === 1) {
         ctx.fillStyle = color;
         ctx.beginPath();
-        ctx.arc(p.x, p.y, r * 0.72, 0, Math.PI * 2);
+        ctx.arc(px, py, r * 0.72, 0, Math.PI * 2);
         ctx.fill();
         ctx.globalAlpha = alpha * 0.7;
         ctx.strokeStyle = color;
         ctx.lineWidth = 1.2;
         ctx.beginPath();
-        ctx.arc(p.x, p.y, r * 1.35, 0, Math.PI * 2);
+        ctx.arc(px, py, r * 1.35, 0, Math.PI * 2);
         ctx.stroke();
       } else if (n.layer === 2) {
         ctx.fillStyle = color;
         ctx.beginPath();
-        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+        ctx.arc(px, py, r, 0, Math.PI * 2);
         ctx.fill();
         if (vis === "hi") {
           ctx.strokeStyle = lighten(color, 0.55);
@@ -2423,19 +2574,21 @@
           ctx.stroke();
         }
       } else {
-        const halo = nodeGlowProfile2D(n, d, vis);
-        if (halo) {
-          const sprite = glowSprite2D(color);
-          if (sprite) {
-            const hr = r * halo.radius;
-            ctx.globalAlpha = alpha * halo.alpha;
-            ctx.drawImage(sprite, p.x - hr, p.y - hr, hr * 2, hr * 2);
-            ctx.globalAlpha = alpha;
+        if (!(haloLod && vis !== "hi")) {
+          const halo = nodeGlowProfile2D(n, d, vis);
+          if (halo) {
+            const sprite = glowSprite2D(color);
+            if (sprite) {
+              const hr = r * halo.radius;
+              ctx.globalAlpha = alpha * halo.alpha;
+              ctx.drawImage(sprite, px - hr, py - hr, hr * 2, hr * 2);
+              ctx.globalAlpha = alpha;
+            }
           }
         }
         ctx.fillStyle = color;
         ctx.beginPath();
-        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+        ctx.arc(px, py, r, 0, Math.PI * 2);
         ctx.fill();
       }
       if (vis === "hi") ctx.restore();
@@ -2444,7 +2597,7 @@
         ctx.strokeStyle = palette.accent;
         ctx.lineWidth = 1.6;
         ctx.beginPath();
-        ctx.arc(p.x, p.y, Math.max(4, r + 4), 0, Math.PI * 2);
+        ctx.arc(px, py, Math.max(4, r + 4), 0, Math.PI * 2);
         ctx.stroke();
       }
     }
@@ -2455,23 +2608,26 @@
         ctx.textAlign = "center";
         ctx.textBaseline = "top";
         let lastX = -Infinity;
+        let lastFont = "";
         const minGap = 64;
+        const axisLabelY = originY + (axis.y + 13 - camY) * scale;
         for (const day of axis.days) {
-          const p = worldToScreen2D(day.cx, axis.y + 13);
-          if (p.x < -80 || p.x > width + 80) continue;
-          if (p.x - lastX < minGap) continue;
-          const dayPx = Math.abs(day.x1 - day.x0) * d.cam.scale;
+          const px = originX + (day.cx - camX) * scale;
+          if (px < -80 || px > width + 80) continue;
+          if (px - lastX < minGap) continue;
+          const dayPx = Math.abs(day.x1 - day.x0) * scale;
           const full = dayPx >= 76;
           const text = full ? day.day : day.day.slice(5);
-          ctx.font = `${full ? 10 : 9}px system-ui, "Segoe UI", sans-serif`;
+          const font = `${full ? 10 : 9}px system-ui, "Segoe UI", sans-serif`;
+          if (font !== lastFont) { ctx.font = font; lastFont = font; }
           const tw = ctx.measureText(text).width;
           ctx.globalAlpha = 0.58;
           ctx.fillStyle = palette.bg0;
-          ctx.fillRect(p.x - tw / 2 - 4, p.y - 1, tw + 8, 14);
+          ctx.fillRect(px - tw / 2 - 4, axisLabelY - 1, tw + 8, 14);
           ctx.globalAlpha = 0.88;
           ctx.fillStyle = palette.muted;
-          ctx.fillText(text, p.x, p.y);
-          lastX = p.x;
+          ctx.fillText(text, px, axisLabelY);
+          lastX = px;
         }
         ctx.restore();
       }
@@ -2485,13 +2641,18 @@
     if (state.view === "focus" || state.view === "timeline") return;
     const regions = ensurePartitions();
     if (!regions || !regions.length) return;
+    const camX = d.cam.x, camY = d.cam.y, scale = d.cam.scale;
+    const originX = d.width * 0.5;
+    const originY = twoDCenterY();
     for (const region of regions) {
-      const p0 = worldToScreen2D(region.x0, region.y0);
-      const p1 = worldToScreen2D(region.x1, region.y1);
-      const x = Math.min(p0.x, p1.x);
-      const y = Math.min(p0.y, p1.y);
-      const w = Math.abs(p1.x - p0.x);
-      const h = Math.abs(p1.y - p0.y);
+      const x0 = originX + (region.x0 - camX) * scale;
+      const y0 = originY + (region.y0 - camY) * scale;
+      const x1 = originX + (region.x1 - camX) * scale;
+      const y1 = originY + (region.y1 - camY) * scale;
+      const x = Math.min(x0, x1);
+      const y = Math.min(y0, y1);
+      const w = Math.abs(x1 - x0);
+      const h = Math.abs(y1 - y0);
       if (x > d.width + 60 || y > d.height + 60 || x + w < -60 || y + h < -60) continue;
       ctx.save();
       ctx.globalAlpha = 0.075;
@@ -2511,31 +2672,34 @@
     const d = twoD;
     if (!d) return [];
     const cam = d.cam;
+    const camX = cam.x, camY = cam.y, scale = cam.scale;
+    const originX = width * 0.5;
+    const originY = twoDCenterY();
     const timeline = state.view === "timeline";
-    const zoomFactor = clamp(cam.scale / 0.8, 0.35, 1.5);
+    const zoomFactor = clamp(scale / 0.8, 0.35, 1.5);
     let maxCount = Math.max(8, Math.round(clamp(72 * zoomFactor, 10, 96)));
     if (timeline) maxCount = Math.min(maxCount, 24);
     if (state.clusterMode !== "off" && state.view === "galaxy") maxCount = Math.max(maxCount, 48);
     const candidates = [];
     const seen = new Set();
-    const project = (x, y) => worldToScreen2D(x, y);
     const addNode = (n, priority, force = false) => {
       if (!n || seen.has(n.id) || isBlocked(n)) return;
       if (!Number.isFinite(n.__2x) || !Number.isFinite(n.__2y)) return;
-      const apparent = baseScale(n) * cam.scale * (n.layer === 0 ? 2.6 : n.layer === 1 ? 1.5 : 1.2);
+      const apparent = baseScale(n) * scale * (n.layer === 0 ? 2.6 : n.layer === 1 ? 1.5 : 1.2);
       if (!force) {
         const minApparent = n.layer === 0 ? 0 : n.layer === 1 ? 0.9 : n.layer === 2 ? 1.35
           : (timeline ? 3.0 : 2.1);
         if (apparent < minApparent) return;
-        if (n.layer === 3 && cam.scale < (timeline ? 0.5 : 0.42)) return;
+        if (n.layer === 3 && scale < (timeline ? 0.5 : 0.42)) return;
       }
-      const p = project(n.__2x, n.__2y);
-      if (p.x < -100 || p.x > width + 100 || p.y < -60 || p.y > height + 60) return;
+      const sx = originX + (n.__2x - camX) * scale;
+      const sy = originY + (n.__2y - camY) * scale;
+      if (sx < -100 || sx > width + 100 || sy < -60 || sy > height + 60) return;
       seen.add(n.id);
       const major = n.layer <= 1 || n.id === state.hoverId || n.id === state.selectedId;
       const text = n.layer <= 1 ? nameOf(n) : truncate(nameOf(n), 22);
       const fontSize = n.layer === 0 ? 13 : n.layer === 1 ? 12 : 11;
-      const nodeR = nodeScreenRadius2D(n, cam.scale, n.__vis || "normal");
+      const nodeR = nodeScreenRadius2D(n, scale, n.__vis || "normal");
       const lift = n.layer === 0 ? Math.max(14, nodeR + 9)
         : n.layer === 1 ? Math.max(10, nodeR + 7)
         : Math.max(6, nodeR + 5);
@@ -2550,8 +2714,8 @@
         lift,
         boxW: approxLabelWidth(text, fontSize),
         boxH: n.layer === 0 ? 26 : 18,
-        anchorX: p.x,
-        anchorY: p.y - lift,
+        anchorX: sx,
+        anchorY: sy - lift,
         importance: Number(n.importance) || 0,
       });
     };
@@ -2588,8 +2752,7 @@
       for (const n of scope.nodes) if (n.layer <= 1) addNode(n, 55, true);
     } else {
       for (const n of scope.nodes) if (n.layer <= 1) addNode(n, n.layer === 0 ? 72 : 62, true);
-      let maxImp = 1;
-      for (const n of scope.nodes) if (n.layer >= 2) maxImp = Math.max(maxImp, Number(n.importance) || 0);
+      const maxImp = Math.max(1, scope.__maxEntityImp || 0, scope.__maxPointImp || 0);
       const ranked = [];
       for (const n of scope.nodes) {
         if (n.layer < 2 || isBlocked(n)) continue;
@@ -2608,7 +2771,10 @@
     if (!state.query && partitionActive() && (state.view === "galaxy" || state.view === "health")) {
       const regions = ensurePartitions() || [];
       for (const region of regions) {
-        const p = project(region.cx, region.cy);
+        const p = {
+          x: originX + (region.cx - camX) * scale,
+          y: originY + (region.cy - camY) * scale,
+        };
         if (p.x < 0 || p.x > width || p.y < 0 || p.y > height) continue;
         const rid = "region:" + region.key;
         if (seen.has(rid)) continue;
@@ -2640,7 +2806,10 @@
         // 分区布局下分区标签已经标注了同名聚类，避免 cluster 与 region 标签叠影重复。
         if (partitionActive() && regionBaseNames.has(clusterNameOf(cluster))) continue;
         const center = clusterCenter2D(cluster);
-        const p = project(center.x, center.y);
+        const p = {
+          x: originX + (center.x - camX) * scale,
+          y: originY + (center.y - camY) * scale,
+        };
         if (p.x < 0 || p.x > width || p.y < 0 || p.y > height) continue;
         const cid = "cluster:" + cluster.key;
         if (seen.has(cid)) continue;
@@ -2731,7 +2900,9 @@
     if (!d || !scope) return;
     if (!state.showLabels) {
       acceptedLabels = [];
-      for (const el of labelPool.values()) el.classList.remove("show");
+      for (const el of labelPool.values()) {
+        if (el._shown !== false) { el.classList.remove("show"); el._shown = false; }
+      }
       if (labelPool.size) {
         labelPool.forEach((el) => el.remove());
         labelPool.clear();
@@ -2743,22 +2914,29 @@
     const camSig = [
       Math.round(cam.x / 6), Math.round(cam.y / 6), Math.round(cam.scale * 60),
     ].join("|");
-    const sig = [
-      scopeToken, state.view, state.query, state.hoverId || "", state.hoverEdge || "",
-      state.selectedId || "", state.selectedEdge || "", state.recentDays,
-      [...state.typeFilters].sort().join(","), state.clusterMode || "off",
-      state.focusHops || "1", state.layoutMode || "force",
-      [...state.expandedClusters].sort().join(","),
-      scope.overview ? (scope.overview.collapsedNodes || 0) : "",
-      scope.__partitionSig || "",
-    ].join("|");
-    if (force || labelsDirty || now - d.labelsBuiltAt > 320 || sig !== d.labelsSig || camSig !== d.labelsCamSig) {
+    const rebuildByTime = now - d.labelsBuiltAt > 320;
+    if (force || labelsDirty || rebuildByTime || camSig !== d.labelsCamSig) {
+      let sig = d.labelsSig;
+      if (force || labelsDirty || rebuildByTime || !sig) {
+        sig = [
+          scopeToken, state.view, state.query, state.hoverId || "", state.hoverEdge || "",
+          state.selectedId || "", state.selectedEdge || "", state.recentDays,
+          [...state.typeFilters].sort().join(","), state.clusterMode || "off",
+          state.focusHops || "1", state.layoutMode || "force",
+          [...state.expandedClusters].sort().join(","),
+          scope.overview ? (scope.overview.collapsedNodes || 0) : "",
+          scope.__partitionSig || "",
+        ].join("|");
+      }
       labelsDirty = false;
       d.labelsBuiltAt = now;
       d.labelsSig = sig;
       d.labelsCamSig = camSig;
       acceptedLabels = selectLabels2D(d.width, d.height);
     }
+    const camX = cam.x, camY = cam.y, scale = cam.scale;
+    const originX = d.width * 0.5;
+    const originY = twoDCenterY();
     const keep = new Set();
     for (const item of acceptedLabels) {
       const n = item.node;
@@ -2776,9 +2954,8 @@
       if (item.fixedScreen) {
         sx = item.anchorX; sy = item.anchorY;
       } else {
-        const p = worldToScreen2D(wx, wy);
-        sx = p.x;
-        sy = p.y - (n ? item.lift : 0);
+        sx = originX + (wx - camX) * scale;
+        sy = originY + (wy - camY) * scale - (n ? item.lift : 0);
       }
       const itemCls = item.className || "";
       if (itemCls.indexOf("region") >= 0 || itemCls.indexOf("cluster") >= 0) {
@@ -2789,24 +2966,49 @@
         el = document.createElement("div");
         el.className = "g-label";
         el.innerHTML = '<i></i><span class="txt"></span>';
+        el._txt = el.querySelector(".txt");
+        el._dot = el.querySelector("i");
+        el._label = "";
+        el._color = "";
+        el._z = "";
+        el._cls = "";
+        el._tf = "";
+        el._shown = false;
         labelsLayer.appendChild(el);
         labelPool.set(item.id, el);
       }
       keep.add(item.id);
-      el.classList.add("show");
-      el.classList.toggle("root", item.className.indexOf("root") >= 0);
-      el.classList.toggle("major", item.className.indexOf("major") >= 0);
-      el.classList.toggle("cluster", item.className.indexOf("cluster") >= 0);
-      el.classList.toggle("region", item.className.indexOf("region") >= 0);
-      el.style.zIndex = item.priority >= 95 || item.className.indexOf("root") >= 0 ? "4" : item.className.indexOf("region") >= 0 ? "3" : item.className.indexOf("cluster") >= 0 ? "0" : "2";
-      const txt = el.querySelector(".txt");
-      if (txt.textContent !== item.label) txt.textContent = item.label;
-      const dot = el.querySelector("i");
-      dot.style.setProperty("--c", item.color);
-      el.style.transform = `translate(${sx.toFixed(1)}px, ${sy.toFixed(1)}px) translate(-50%, -50%)`;
+      if (!el._shown) { el.classList.add("show"); el._shown = true; }
+      const cls = (itemCls.indexOf("root") >= 0 ? "r" : "")
+        + (itemCls.indexOf("major") >= 0 ? "m" : "")
+        + (itemCls.indexOf("cluster") >= 0 ? "c" : "")
+        + (itemCls.indexOf("region") >= 0 ? "g" : "");
+      if (el._cls !== cls) {
+        el._cls = cls;
+        el.classList.toggle("root", cls.indexOf("r") >= 0);
+        el.classList.toggle("major", cls.indexOf("m") >= 0);
+        el.classList.toggle("cluster", cls.indexOf("c") >= 0);
+        el.classList.toggle("region", cls.indexOf("g") >= 0);
+      }
+      const zOrder = item.priority >= 95 || itemCls.indexOf("root") >= 0 ? "4"
+        : itemCls.indexOf("region") >= 0 ? "3" : itemCls.indexOf("cluster") >= 0 ? "0" : "2";
+      if (el._z !== zOrder) { el._z = zOrder; el.style.zIndex = zOrder; }
+      if (el._label !== item.label) {
+        el._label = item.label;
+        el._txt.textContent = item.label;
+      }
+      if (el._color !== item.color) {
+        el._color = item.color;
+        el._dot.style.setProperty("--c", item.color);
+      }
+      const tf = `translate(${sx.toFixed(1)}px, ${sy.toFixed(1)}px) translate(-50%, -50%)`;
+      if (el._tf !== tf) { el._tf = tf; el.style.transform = tf; }
     }
     for (const [id, el] of labelPool) {
-      if (!keep.has(id)) el.classList.remove("show");
+      if (!keep.has(id) && el._shown !== false) {
+        el.classList.remove("show");
+        el._shown = false;
+      }
     }
     for (const [id, el] of labelPool) {
       const structural = id.indexOf("region:") === 0 || id.indexOf("cluster:") === 0;
@@ -2819,12 +3021,12 @@
 
   function update2DFrame(now) {
     const d = twoD;
-    if (!d || !scope) return;
+    if (!d || !scope) return false;
     let active = false;
     if (update2DCameraAnim(now)) active = true;
     if (d.simActive) {
       tick2DSimulation();
-      active = true;
+      active = active || d.simActive;
     }
     if (d.needsRender || active) {
       draw2D();
@@ -2832,6 +3034,7 @@
       if (state.view === "focus") updateFocusGuide();
     }
     if (active) updateRenderStatus();
+    return active;
   }
 
   function dispose3DResources() {
@@ -2873,6 +3076,7 @@
     const host = $("graph");
     if (host) host.hidden = false;
     if (graph) return graph;
+    if (!vendorReady()) throw new Error("3D 引擎尚未加载");
     if (!GEO.sphere) buildGeometry();
     if (!TEX.glow || !MAT.rootCore) buildMaterials();
     objects.clear();
@@ -2950,47 +3154,84 @@
     if (!scope) return;
     const pruned = new Set();
     scope.__prunedEdgeIds = pruned;
-    if (state.edgeMode === "none") return;
-    if (state.edgeMode === "all") {
-      for (const edge of scope.edges) pruned.add(edge.id);
-      return;
-    }
-    const limit = Math.max(1, Number(state.edgeK) || DEFAULT_EDGE_K);
-    const threshold = Number(state.edgeThreshold);
-    const minScore = Number.isFinite(threshold) ? threshold : DEFAULT_EDGE_THRESHOLD;
-    const byNode = new Map();
-    const push = (nodeId, edge) => {
-      let list = byNode.get(nodeId);
-      if (!list) { list = []; byNode.set(nodeId, list); }
-      list.push(edge);
-    };
-    for (const edge of scope.edges) {
-      if (edgeWeight(edge) < minScore) continue;
-      const s = endId(edge.source), t = endId(edge.target);
-      if (!nodeById.has(s) || !nodeById.has(t)) continue;
-      push(s, edge);
-      push(t, edge);
-    }
+    scope.__prunedLinks = [];
     const accepted = new Map();
-    for (const [nodeId, list] of byNode) {
-      list.sort((a, b) => edgeWeight(b) - edgeWeight(a) || String(a.id).localeCompare(String(b.id)));
-      accepted.set(nodeId, new Set(list.slice(0, limit).map((edge) => edge.id)));
-    }
-    for (const edge of scope.edges) {
-      if (edgeWeight(edge) < minScore) continue;
-      const s = endId(edge.source), t = endId(edge.target);
-      const left = accepted.get(s), right = accepted.get(t);
-      if (left && right && left.has(edge.id) && right.has(edge.id)) pruned.add(edge.id);
-    }
-    if (state.clusterMode !== "off" && state.expandedClusters.size) {
-      for (const edge of scope.edges) {
-        if (pruned.has(edge.id)) continue;
-        const a = nodeById.get(endId(edge.source)), b = nodeById.get(endId(edge.target));
-        if (!a || !b || a.layer < 2 || b.layer < 2) continue;
-        const ka = clusterKeyOf(a);
-        if (ka && ka === clusterKeyOf(b) && state.expandedClusters.has(ka)) pruned.add(edge.id);
+    if (state.edgeMode !== "none") {
+      if (state.edgeMode === "all") {
+        for (const edge of scope.edges) pruned.add(edge.id);
+      } else {
+        const limit = Math.max(1, Number(state.edgeK) || DEFAULT_EDGE_K);
+        const threshold = Number(state.edgeThreshold);
+        const minScore = Number.isFinite(threshold) ? threshold : DEFAULT_EDGE_THRESHOLD;
+        const byNode = new Map();
+        const push = (nodeId, edge) => {
+          let list = byNode.get(nodeId);
+          if (!list) { list = []; byNode.set(nodeId, list); }
+          list.push(edge);
+        };
+        for (const edge of scope.edges) {
+          if (edgeWeight(edge) < minScore) continue;
+          const s = endId(edge.source), t = endId(edge.target);
+          if (!nodeById.has(s) || !nodeById.has(t)) continue;
+          push(s, edge);
+          push(t, edge);
+        }
+        for (const [nodeId, list] of byNode) {
+          list.sort((a, b) => edgeWeight(b) - edgeWeight(a) || String(a.id).localeCompare(String(b.id)));
+          accepted.set(nodeId, new Set(list.slice(0, limit).map((edge) => edge.id)));
+        }
+        for (const edge of scope.edges) {
+          if (edgeWeight(edge) < minScore) continue;
+          const s = endId(edge.source), t = endId(edge.target);
+          const left = accepted.get(s), right = accepted.get(t);
+          if (left && right && left.has(edge.id) && right.has(edge.id)) pruned.add(edge.id);
+        }
+        if (state.clusterMode !== "off" && state.expandedClusters.size) {
+          for (const edge of scope.edges) {
+            if (pruned.has(edge.id)) continue;
+            const a = nodeById.get(endId(edge.source)), b = nodeById.get(endId(edge.target));
+            if (!a || !b || a.layer < 2 || b.layer < 2) continue;
+            const ka = clusterKeyOf(a);
+            if (ka && ka === clusterKeyOf(b) && state.expandedClusters.has(ka)) pruned.add(edge.id);
+          }
+        }
       }
     }
+    // 2D rendering / layout iterates this compact wrapper list instead of all
+    // edges, and the cached node references avoid two Map lookups per edge per frame.
+    const links = [];
+    for (const edge of scope.edges) {
+      if (!pruned.has(edge.id)) continue;
+      const a = nodeById.get(endId(edge.source));
+      const b = nodeById.get(endId(edge.target));
+      if (!a || !b) continue;
+      links.push(Object.assign({}, edge, { source: a, target: b, __edge: edge }));
+    }
+    scope.__prunedLinks = links;
+    scope.__links2DKey = "";
+    scope.__links2DCache = links;
+  }
+
+  // Hover/selected edges stay visible even when the edge policy pruned them.
+  function linksFor2D() {
+    if (!scope) return [];
+    const key = (state.hoverEdge || "") + "|" + (state.selectedEdge || "");
+    if (scope.__links2DKey === key && scope.__links2DCache) return scope.__links2DCache;
+    const base = scope.__prunedLinks || [];
+    const active = [];
+    for (const id of [state.hoverEdge, state.selectedEdge]) {
+      if (!id || (scope.__prunedEdgeIds && scope.__prunedEdgeIds.has(id))) continue;
+      const edge = edgeById.get(id);
+      if (!edge) continue;
+      const a = nodeById.get(endId(edge.source));
+      const b = nodeById.get(endId(edge.target));
+      if (!a || !b) continue;
+      active.push(Object.assign({}, edge, { source: a, target: b, __edge: edge }));
+    }
+    const out = active.length ? base.concat(active) : base;
+    scope.__links2DKey = key;
+    scope.__links2DCache = out;
+    return out;
   }
 
   function renderLinksForScope() {
@@ -3011,7 +3252,7 @@
     rebuildPrunedEdges();
     labelsDirty = true;
     if (is2DMode() || !graph) {
-      if (twoD) twoD.needsRender = true;
+      schedule2DRender();
       applyVisuals();
       updateRenderStatus();
       return;
@@ -3099,7 +3340,7 @@
 
   function scheduleLinkRefresh() {
     if (is2DMode()) {
-      if (twoD) twoD.needsRender = true;
+      schedule2DRender();
       return;
     }
     if (linkQueued || !graph) return;
@@ -3122,12 +3363,19 @@
       if (!isBlocked(n)) visibleNodes++;
     }
     let visibleEdges = 0;
-    for (const e of scope.edges) {
-      if (scope.__prunedEdgeIds && !scope.__prunedEdgeIds.has(e.id)) continue;
-      const a = nodeById.get(endId(e.source)), b = nodeById.get(endId(e.target));
-      if (!a || !b) continue;
-      if (isBlocked(a) || isBlocked(b)) continue;
-      visibleEdges++;
+    if (is2DMode()) {
+      for (const l of scope.__prunedLinks || []) {
+        const a = l.source, b = l.target;
+        if (a && b && !isBlocked(a) && !isBlocked(b)) visibleEdges++;
+      }
+    } else {
+      for (const e of scope.edges) {
+        if (scope.__prunedEdgeIds && !scope.__prunedEdgeIds.has(e.id)) continue;
+        const a = nodeById.get(endId(e.source)), b = nodeById.get(endId(e.target));
+        if (!a || !b) continue;
+        if (isBlocked(a) || isBlocked(b)) continue;
+        visibleEdges++;
+      }
     }
     const totalNodes = scope.overview ? scope.overview.totalNodes : scope.nodes.length;
     const clusterInfo = state.clusterMode !== "off" && scope.__clusters ? ` · 簇 ${scope.__clusters.size}` : "";
@@ -3215,14 +3463,12 @@
   }
 
   function catalogEntry(id) {
-    return catalog.find((s) => s.id === id) || null;
+    return catalog.find((s) => s.id === id || (Array.isArray(s.aliases) && s.aliases.includes(id))) || null;
   }
   function labelOf(id) {
     const entry = catalogEntry(id);
     return entry ? (entry.label || entry.id) : (id || "选择群");
   }
-
-  function scopeCacheKey(id, mode) { return id + "|" + mode; }
 
   function trimScopeCache(keepKey) {
     // Keep a handful of recently opened galaxies (both overview and full).
@@ -3244,10 +3490,7 @@
     }
     let payload;
     try {
-      payload = cached || await fetchScopeGraph(id, {
-        overview: mode === "overview",
-        limit: opts.limit || state.overviewLimit,
-      });
+      payload = cached || await fetchScopePayload(id, mode, opts);
     } catch (error) {
       if (token !== scopeToken) return false;
       scopeLoading = null;
@@ -3402,7 +3645,7 @@
     const cached = scopeCache.get(cacheKey);
     const started = startFullLoadTicker();
     try {
-      const payload = cached || await fetchScopeGraph(scopeId, { overview: false });
+      const payload = cached || await fetchScopePayload(scopeId, "full");
       if (!cached) {
         scopeCache.set(cacheKey, payload);
         trimScopeCache(cacheKey);
@@ -3435,10 +3678,7 @@
     const cacheKey = scopeCacheKey(scopeId, "overview");
     const cached = scopeCache.get(cacheKey);
     try {
-      const payload = cached || await fetchScopeGraph(scopeId, {
-        overview: true,
-        limit: state.overviewLimit,
-      });
+      const payload = cached || await fetchScopePayload(scopeId, "overview");
       if (!cached) {
         scopeCache.set(cacheKey, payload);
         trimScopeCache(cacheKey);
@@ -3578,8 +3818,8 @@
     acceptedLabels = [];
     labelsDirty = true;
     entranceEpoch = performance.now();
-    entranceDone = is2DMode() || fast;
-    state.entranceActive = !is2DMode() && !fast;
+    entranceDone = is2DMode() || fast || reducedMotion;
+    state.entranceActive = !is2DMode() && !fast && !reducedMotion;
     firstFrameMs = null;
     bootMs = performance.now() - navStart;
 
@@ -3589,7 +3829,7 @@
       const d = init2D();
       if ($("graph2d")) $("graph2d").hidden = false;
       if ($("graph")) $("graph").hidden = true;
-      if (d) { d.simActive = false; d.camAnim = null; d.needsRender = true; }
+      if (d) { d.simActive = false; d.camAnim = null; schedule2DRender(); }
     } else {
       disposePartitionObjects();
       const allLinks = renderLinksForScope();
@@ -3892,7 +4132,7 @@
     if (state.view === "focus" || state.view === "timeline") {
       labelsDirty = true;
       if (is2DMode()) {
-        if (twoD) twoD.needsRender = true;
+        schedule2DRender();
         applyVisuals();
       } else {
         applyVisuals();
@@ -3924,11 +4164,32 @@
       : "布局：社区分区（确定性区域）");
   }
 
-  function setMode(mode) {
+  function setModeBusy(busy) {
+    const btn = $("modeBtn");
+    if (!btn) return;
+    btn.disabled = !!busy;
+    btn.classList.toggle("loading", !!busy);
+    btn.setAttribute("aria-busy", busy ? "true" : "false");
+  }
+
+  async function setMode(mode) {
     const next = mode === "2d" ? "2d" : "3d";
     if (next === state.mode) {
       applyModeButton();
       return;
+    }
+    if (next === "3d" && !vendorReady()) {
+      setModeBusy(true);
+      showToast("正在加载 3D 引擎…");
+      try {
+        await loadVendorScripts();
+      } catch (error) {
+        setModeBusy(false);
+        showToast("3D 引擎加载失败：" + (error && error.message ? error.message : error));
+        return;
+      }
+      setModeBusy(false);
+      if (state.mode === "3d") return;
     }
     state.mode = next;
     writeStore(MODE_KEY, state.mode);
@@ -3958,7 +4219,7 @@
       if ($("graph")) $("graph").hidden = true;
       const d = init2D();
       sync2DSize();
-      if (d) { d.camAnim = null; d.simActive = false; d.needsRender = true; }
+      if (d) { d.camAnim = null; d.simActive = false; schedule2DRender(); }
       labelsDirty = true;
       scope.__layout2DKey = "";
       if (state.view === "focus") {
@@ -4060,7 +4321,7 @@
     updateToolsToggle();
     syncChromeHeight();
     labelsDirty = true;
-    if (twoD) twoD.needsRender = true;
+    schedule2DRender();
     if (!opts.silent) showToast(state.toolsCollapsed ? "筛选与工具已收起" : "筛选与工具已展开");
   }
 
@@ -4577,7 +4838,7 @@
     }
     labelsDirty = true;
     if (is2DMode()) {
-      if (twoD) twoD.needsRender = true;
+      schedule2DRender();
       updateLabels(true);
       updateFocusControls();
       updateRenderStatus();
@@ -4927,15 +5188,19 @@
     state.cameraDist = camDist;
     const zoom = clamp(DEFAULT_LABEL_DIST / camDist, 0.25, 2.2);
     const distBucket = Math.round(camDist / 120);
-    const sig = [
-      scopeToken, state.view, state.query, state.hoverId || "", state.hoverEdge || "",
-      state.selectedId || "", state.selectedEdge || "", state.recentDays,
-      [...state.typeFilters].sort().join(","), state.lod ? 1 : 0, distBucket,
-      state.clusterMode || "off", state.focusHops || "1", state.layoutMode || "force",
-      [...state.expandedClusters].sort().join(","),
-      scope.overview ? (scope.overview.collapsedNodes || 0) : "",
-      scope.__partitionSig || "",
-    ].join("|");
+    let sig = labelsSig;
+    if (force || labelsDirty || now - lastLabelSigAt > 140) {
+      lastLabelSigAt = now;
+      sig = [
+        scopeToken, state.view, state.query, state.hoverId || "", state.hoverEdge || "",
+        state.selectedId || "", state.selectedEdge || "", state.recentDays,
+        [...state.typeFilters].sort().join(","), state.lod ? 1 : 0, distBucket,
+        state.clusterMode || "off", state.focusHops || "1", state.layoutMode || "force",
+        [...state.expandedClusters].sort().join(","),
+        scope.overview ? (scope.overview.collapsedNodes || 0) : "",
+        scope.__partitionSig || "",
+      ].join("|");
+    }
     if (force || labelsDirty || now - labelsBuiltAt > 320 || sig !== labelsSig) {
       labelsDirty = false;
       labelsBuiltAt = now;
@@ -4967,21 +5232,43 @@
         el = document.createElement("div");
         el.className = "g-label";
         el.innerHTML = '<i></i><span class="txt"></span>';
+        el._txt = el.querySelector(".txt");
+        el._dot = el.querySelector("i");
+        el._cls = "";
+        el._z = "";
+        el._label = "";
+        el._color = "";
+        el._tf = "";
+        el._shown = false;
         labelsLayer.appendChild(el);
         labelPool.set(item.id, el);
       }
       keep.add(item.id);
-      el.classList.add("show");
-      el.classList.toggle("root", item.className.indexOf("root") >= 0);
-      el.classList.toggle("major", item.className.indexOf("major") >= 0);
-      el.classList.toggle("cluster", item.className.indexOf("cluster") >= 0);
-      el.classList.toggle("region", item.className.indexOf("region") >= 0);
-      el.style.zIndex = item.priority >= 95 || item.className.indexOf("root") >= 0 ? "4" : item.className.indexOf("region") >= 0 ? "3" : item.className.indexOf("cluster") >= 0 ? "0" : "2";
-      const txt = el.querySelector(".txt");
-      if (txt.textContent !== item.label) txt.textContent = item.label;
-      const dot = el.querySelector("i");
-      dot.style.setProperty("--c", item.color);
-      el.style.transform = `translate(${sx.toFixed(1)}px, ${sy.toFixed(1)}px) translate(-50%, -50%)`;
+      if (!el._shown) { el._shown = true; el.classList.add("show"); }
+      const cls = (itemCls.indexOf("root") >= 0 ? "r" : "")
+        + (itemCls.indexOf("major") >= 0 ? "m" : "")
+        + (itemCls.indexOf("cluster") >= 0 ? "c" : "")
+        + (itemCls.indexOf("region") >= 0 ? "g" : "");
+      if (el._cls !== cls) {
+        el._cls = cls;
+        el.classList.toggle("root", cls.indexOf("r") >= 0);
+        el.classList.toggle("major", cls.indexOf("m") >= 0);
+        el.classList.toggle("cluster", cls.indexOf("c") >= 0);
+        el.classList.toggle("region", cls.indexOf("g") >= 0);
+      }
+      const zOrder = item.priority >= 95 || itemCls.indexOf("root") >= 0 ? "4"
+        : itemCls.indexOf("region") >= 0 ? "3" : itemCls.indexOf("cluster") >= 0 ? "0" : "2";
+      if (el._z !== zOrder) { el._z = zOrder; el.style.zIndex = zOrder; }
+      if (el._label !== item.label) {
+        el._label = item.label;
+        el._txt.textContent = item.label;
+      }
+      if (el._color !== item.color) {
+        el._color = item.color;
+        el._dot.style.setProperty("--c", item.color);
+      }
+      const tf = `translate(${sx.toFixed(1)}px, ${sy.toFixed(1)}px) translate(-50%, -50%)`;
+      if (el._tf !== tf) { el._tf = tf; el.style.transform = tf; }
     }
     for (const [id, el] of labelPool) {
       if (!keep.has(id)) {
@@ -5059,7 +5346,11 @@
      forgiving radius. That is what makes the crowded centre usable: several
      overlapping targets are offered as a list instead of guessing one. */
 
-  const pickVec = new THREE.Vector3();
+  // Created lazily so loading the module in 2D mode never needs THREE.
+  let pickVec = null;
+  function pickVector() {
+    return pickVec || (pickVec = new THREE.Vector3());
+  }
   const NODE_PICK_RADIUS = [20, 16, 12, 9];
   const EDGE_PICK_RADIUS = 6.5;
 
@@ -5077,16 +5368,18 @@
     const len2 = dx * dx + dy * dy;
     let t = len2 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0;
     t = clamp(t, 0, 1);
-    return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+    const ex = px - (ax + t * dx), ey = py - (ay + t * dy);
+    return Math.sqrt(ex * ex + ey * ey);
   }
   function projectToScreen(n, width, height) {
     const camera = graph && graph.camera();
     if (!camera) return null;
-    pickVec.set(n.x || 0, n.y || 0, n.z || 0).project(camera);
-    if (pickVec.z < -1 || pickVec.z > 1) return null;
+    const vec = pickVector();
+    vec.set(n.x || 0, n.y || 0, n.z || 0).project(camera);
+    if (vec.z < -1 || vec.z > 1) return null;
     return {
-      x: (pickVec.x * 0.5 + 0.5) * width,
-      y: (-pickVec.y * 0.5 + 0.5) * height,
+      x: (vec.x * 0.5 + 0.5) * width,
+      y: (-vec.y * 0.5 + 0.5) * height,
     };
   }
 
@@ -5417,7 +5710,7 @@
       if (is2DMode()) {
         // Keep the user's pan/zoom in the 2D timeline; a near miss on a small
         // node should clear the selection, not snap the camera back to overview.
-        if (twoD) twoD.needsRender = true;
+        schedule2DRender();
         labelsDirty = true;
       } else if (graph) {
         graph.cameraPosition({ x: -1080, y: 250, z: -240 }, { x: 0, y: 0, z: 0 }, 800);
@@ -5547,12 +5840,6 @@
         <span class="nl-go">定位</span>
       </button>`;
     }).join("");
-    itemsEl.querySelectorAll(".nl-row").forEach((row) => {
-      row.addEventListener("click", () => {
-        closeNodeList();
-        locateNode(row.dataset.id);
-      });
-    });
   }
 
   function locateNode(id) {
@@ -5611,7 +5898,8 @@
 
   function scopeMatches(entry, query) {
     if (!query) return true;
-    return compact((entry.label || "") + " " + entry.id).includes(query);
+    const aliases = Array.isArray(entry.aliases) ? entry.aliases.join(" ") : "";
+    return compact((entry.label || "") + " " + entry.id + " " + aliases).includes(query);
   }
 
   function renderScopePicker() {
@@ -6194,7 +6482,7 @@
     if (!scope || state.view !== "timeline") return;
     if (is2DMode()) {
       labelsDirty = true;
-      if (twoD) twoD.needsRender = true;
+      schedule2DRender();
       updateLabels();
       updateRenderStatus();
       return;
@@ -6250,7 +6538,7 @@
     palette = readPalette();
     if (is2DMode() || !graph) {
       labelsDirty = true;
-      if (twoD) twoD.needsRender = true;
+      schedule2DRender();
       drawDust();
       updateThemeButton();
       updateLabels();
@@ -6303,10 +6591,13 @@
       drawDust();
     };
     const move = (ev) => {
+      if (reducedMotion) return;
       const nx = (ev.clientX / window.innerWidth - 0.5) * 2;
       const ny = (ev.clientY / window.innerHeight - 0.5) * 2;
+      if (nx === dust.tx && ny === dust.ty) return;
       dust.tx = nx;
       dust.ty = ny;
+      wakeLoop();
     };
     window.addEventListener("pointermove", move, { passive: true });
     window.addEventListener("resize", () => setTimeout(rebuild, 80));
@@ -6344,15 +6635,22 @@
     }
   }
 
+  function dustMoving() {
+    return Math.abs(dust.tx - dust.px) > 0.001 || Math.abs(dust.ty - dust.py) > 0.001;
+  }
+
   function dustTick(now) {
-    if (now - lastDustT < 110) return;
+    if (reducedMotion) return false;
+    if (now - lastDustT < 110) return dustMoving();
     lastDustT = now;
     const ease = 0.08;
     dust.px += (dust.tx - dust.px) * ease;
     dust.py += (dust.ty - dust.py) * ease;
-    if (Math.abs(dust.tx - dust.px) > 0.001 || Math.abs(dust.ty - dust.py) > 0.001) {
+    if (dustMoving()) {
       drawDust();
+      return true;
     }
+    return false;
   }
 
   function mulberry32(seed) {
@@ -6421,7 +6719,7 @@
   }
 
   function autoOrbit(now, dt) {
-    if (!graph || !orbitEnabled || !entranceDone || state.selectedId) return;
+    if (reducedMotion || !graph || !orbitEnabled || !entranceDone || state.selectedId) return;
     if (state.view !== "galaxy" && state.view !== "health") return;
     // Orbiting around Y would tilt the plane and reintroduce depth occlusion.
     if (isPlanar()) return;
@@ -6479,20 +6777,36 @@
     }
   }
 
-  function loop(t) {
-    if (!alive) return;
+  function wakeLoop() {
+    if (!alive || document.hidden) return;
+    if (loopHandle || loopActive) return;
     loopHandle = requestAnimationFrame(loop);
+  }
+
+  function loop(t) {
+    loopHandle = 0;
+    if (!alive || document.hidden) {
+      loopActive = false;
+      return;
+    }
+    loopActive = true;
     const now = t || performance.now();
     const dt = lastFrameT ? Math.min(80, now - lastFrameT) : 16;
     lastFrameT = now;
+    let keepRunning = false;
     if (scope) {
       if (is2DMode()) {
-        if (state.playing && state.view === "timeline") advanceTimeline(dt);
-        update2DFrame(now);
+        let active = false;
+        if (state.playing && state.view === "timeline") {
+          advanceTimeline(dt);
+          active = true;
+        }
+        if (update2DFrame(now)) active = true;
         if (firstFrameMs == null && entranceEpoch && now - entranceEpoch > 50) {
           firstFrameMs = now - navStart;
         }
-        dustTick(now);
+        if (dustTick(now)) active = true;
+        keepRunning = active;
       } else {
         updateEntrance(now);
         autoOrbit(now, dt);
@@ -6506,9 +6820,16 @@
         if (labelsActive()) updateLabels();
         updateLod(now);
         dustTick(now);
+        keepRunning = true;
       }
+    } else {
+      keepRunning = true;
     }
     updateFps(now);
+    loopActive = false;
+    if (keepRunning && !document.hidden) {
+      loopHandle = requestAnimationFrame(loop);
+    }
   }
 
   function labelsActive() {
@@ -6517,9 +6838,12 @@
 
   function cleanupGalaxy() {
     alive = false;
+    loopActive = false;
     if (loopHandle) cancelAnimationFrame(loopHandle);
+    loopHandle = 0;
     if (pickFrame) cancelAnimationFrame(pickFrame);
     if (twoD && twoD.pickFrame) cancelAnimationFrame(twoD.pickFrame);
+    clearInterval(fullLoadTimer);
     twoD = null;
     clearTimeout(toastTimer);
     closeDialog(null);
@@ -6620,13 +6944,31 @@
     const nodeListClose = $("nodeListClose");
     if (nodeListClose) nodeListClose.addEventListener("click", closeNodeList);
     const nodeListSearch = $("nodeListSearch");
-    if (nodeListSearch) nodeListSearch.addEventListener("input", renderNodeList);
+    let nodeListTimer = 0;
+    if (nodeListSearch) {
+      nodeListSearch.addEventListener("input", () => {
+        clearTimeout(nodeListTimer);
+        nodeListTimer = setTimeout(renderNodeList, 120);
+      });
+      nodeListSearch.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") { ev.preventDefault(); closeNodeList(); }
+      });
+    }
     const nodeListSort = $("nodeListSort");
     if (nodeListSort) nodeListSort.addEventListener("change", renderNodeList);
     const nodeListModal = $("nodeListModal");
     if (nodeListModal) {
       nodeListModal.addEventListener("click", (ev) => {
         if (ev.target === nodeListModal) closeNodeList();
+      });
+    }
+    const nodeListItems = $("nodeListItems");
+    if (nodeListItems) {
+      nodeListItems.addEventListener("click", (ev) => {
+        const row = ev.target && ev.target.closest ? ev.target.closest(".nl-row") : null;
+        if (!row) return;
+        closeNodeList();
+        locateNode(row.dataset.id);
       });
     }
     const loadFullBtn = $("loadFullBtn");
@@ -6655,7 +6997,13 @@
     const orbitBtn = $("orbitBtn");
     if (orbitBtn) orbitBtn.addEventListener("click", toggleOrbit);
     const modeBtn = $("modeBtn");
-    if (modeBtn) modeBtn.addEventListener("click", () => setMode(isPlanar() ? "3d" : "2d"));
+    if (modeBtn) {
+      modeBtn.addEventListener("click", () => {
+        Promise.resolve(setMode(isPlanar() ? "3d" : "2d")).catch((error) => {
+          showToast("切换视图失败：" + (error && error.message ? error.message : error));
+        });
+      });
+    }
     bindScopePicker();
     bindPicking();
     $("themeBtn").addEventListener("click", () => {
@@ -6688,7 +7036,7 @@
         syncGraphSize();
         if (is2DMode()) {
           sync2DSize();
-          if (twoD) { twoD.needsRender = true; labelsDirty = true; }
+          if (twoD) { schedule2DRender(); labelsDirty = true; }
         }
         syncChromeHeight();
         if (state.view === "focus") updateFocusGuide();
@@ -6720,6 +7068,14 @@
       if (ev.key === "3") setView("timeline");
       if (ev.key === "4") setView("health");
     });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        if (loopHandle) { cancelAnimationFrame(loopHandle); loopHandle = 0; }
+        loopActive = false;
+      } else if (alive) {
+        wakeLoop();
+      }
+    });
     window.addEventListener("pagehide", cleanupGalaxy);
     window.addEventListener("beforeunload", cleanupGalaxy);
     if (window.matchMedia) {
@@ -6729,6 +7085,17 @@
           if (!document.documentElement.dataset.theme) applyTheme(null);
         });
       }
+      const rmq = window.matchMedia("(prefers-reduced-motion: reduce)");
+      const syncReduced = () => {
+        reducedMotion = !!rmq.matches;
+        if (reducedMotion) {
+          state.entranceActive = false;
+          entranceDone = true;
+          if (is2DMode() && twoD) schedule2DRender();
+        }
+      };
+      syncReduced();
+      if (rmq.addEventListener) rmq.addEventListener("change", syncReduced);
     }
   }
 
@@ -6785,17 +7152,16 @@
     };
   }
 
-  async function boot() {
-    let cat = null;
-    try {
-      cat = await fetchCatalog();
-    } catch (error) {
-      bootEl.innerHTML = `<div class="boot-inner"><div class="boot-text">无法加载记忆图谱：${esc(String(error.message || error))}<br><a href="./index.html">返回记忆管理</a></div></div>`;
-      return;
-    }
-    catalog = Array.isArray(cat.scopes) ? cat.scopes : [];
-    DATA = { generatedAt: cat.generatedAt || "", scopes: catalog };
+  function showBootError(message) {
+    bootEl.innerHTML = `<div class="boot-inner">
+      <div class="boot-text boot-error">${message}<br><a href="./index.html">返回记忆管理</a></div>
+      <button class="tool-btn primary boot-retry" type="button">重试</button>
+    </div>`;
+    const btn = bootEl.querySelector(".boot-retry");
+    if (btn) btn.addEventListener("click", () => location.reload());
+  }
 
+  async function boot() {
     const bootParams = new URLSearchParams(location.search);
     const edgeParam = bootParams.get("edge");
     if (edgeParam === "smart" || edgeParam === "all" || edgeParam === "none") state.edgeMode = edgeParam;
@@ -6811,19 +7177,51 @@
     const hopParam = bootParams.get("hops");
     if (hopParam === "1" || hopParam === "2" || hopParam === "all") state.focusHops = hopParam;
 
-    palette = readPalette();
+    reducedMotion = prefersReducedMotion();
     loadOrbitPreference();
-    applyOrbitButton();
     loadModePreference();
     loadLayoutPreference();
     loadToolsPreference();
-    if (is2DMode()) {
+
+    const bootText = $("bootText");
+    const wants3D = !is2DMode();
+    let vendorTask = null;
+    if (wants3D) {
+      if (bootText) bootText.textContent = "正在加载 3D 引擎…";
+      // Load WebGL vendor scripts in parallel with the catalog request.
+      vendorTask = loadVendorScripts().then(() => null, (error) => error || new Error("加载失败"));
+    }
+    const requestedScope = bootParams.get("scope");
+    const savedScope = readStore(SCOPE_KEY);
+    if (requestedScope) prefetchScope(requestedScope);
+    else if (savedScope) prefetchScope(savedScope);
+
+    let cat = null;
+    try {
+      cat = await fetchCatalog();
+    } catch (error) {
+      showBootError(`无法加载记忆图谱：${esc(String(error.message || error))}`);
+      return;
+    }
+    catalog = Array.isArray(cat.scopes) ? cat.scopes : [];
+    DATA = { generatedAt: cat.generatedAt || "", scopes: catalog };
+
+    palette = readPalette();
+    applyOrbitButton();
+    if (bootText) bootText.textContent = "正在点亮记忆星系";
+    if (wants3D) {
+      const vendorError = await vendorTask;
+      if (vendorError) {
+        showBootError(`3D 引擎加载失败：${esc(String(vendorError.message || vendorError))}`);
+        return;
+      }
+      if (bootText) bootText.textContent = "正在初始化 3D 场景…";
+      ensure3DGraph();
+    } else {
       if ($("graph2d")) $("graph2d").hidden = false;
       if ($("graph")) $("graph").hidden = true;
       init2D();
       sync2DSize();
-    } else {
-      ensure3DGraph();
     }
     syncGraphSize();
     applyModeButton();
@@ -6840,26 +7238,22 @@
       if (id && id !== state.scopeId && catalogEntry(id)) loadScope(id, true, false);
     });
 
-    const requested = new URLSearchParams(location.search).get("scope");
-    let initial = requested ? catalogEntry(requested) : null;
-    if (!initial) {
-      const saved = readStore(SCOPE_KEY);
-      initial = saved ? catalogEntry(saved) : null;
-    }
+    let initial = requestedScope ? catalogEntry(requestedScope) : null;
+    if (!initial) initial = savedScope ? catalogEntry(savedScope) : null;
     if (!initial) initial = catalog[0];
     if (!initial) {
-      bootEl.innerHTML = `<div class="boot-inner"><div class="boot-text">当前还没有记忆文件。<br><a href="./index.html">返回记忆管理</a></div></div>`;
+      showBootError("当前还没有记忆文件。");
       return;
     }
-    const focusRaw = new URLSearchParams(location.search).get("focus");
+    const focusRaw = bootParams.get("focus");
     const ok = await loadScope(initial.id, false, false);
     if (!ok) {
-      bootEl.innerHTML = `<div class="boot-inner"><div class="boot-text">无法加载这个群的记忆：${esc(labelOf(initial.id))}<br><a href="./index.html">返回记忆管理</a></div></div>`;
+      showBootError(`无法加载这个群的记忆：${esc(labelOf(initial.id))}`);
       return;
     }
     if (focusRaw) await handleFocusQuery(focusRaw);
-    requestAnimationFrame(loop);
-    setTimeout(() => bootEl.classList.add("hide"), 1500);
+    wakeLoop();
+    setTimeout(() => bootEl.classList.add("hide"), 900);
     setTimeout(syncChromeHeight, 60);
     window.__GALAXY__ = {
       state,
@@ -6867,6 +7261,7 @@
       get graph() { return graph; },
       get twoD() { return twoD; },
       get webglActive() { return !!graph; },
+      get vendorLoaded() { return vendorReady(); },
       get scope() { return scope; },
       get catalog() { return catalog; },
       get cache() { return scopeCache; },
@@ -6899,6 +7294,8 @@
       stats: statsSnapshot,
       resetCamera,
       flyGalaxy,
+      wakeLoop,
+      loadVendorScripts,
       ready: true,
     };
   }

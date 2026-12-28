@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -25,6 +26,8 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .config import Settings
+from .contract import verify_read_contract
+from .media import is_http_url as _is_http_url
 from .migration import legacy_messages_roots
 from .query import (
     archive_stats,
@@ -36,6 +39,13 @@ from .query import (
     list_scopes,
     scope_dir,
     scope_names as read_scope_names,
+)
+from .records import visible_attachments
+from .size_guard import check_size_guard
+from .stats_cache import (
+    empty_entry as _empty_stats_entry,
+    get_stats_cache,
+    record_chat_name as _record_chat_name_impl,
 )
 from .store import MessageArchiveStore, parse_day
 
@@ -63,9 +73,12 @@ MAX_FIND_RECORDS = 120000
 MAX_FIND_BYTES = 16 * 1024 * 1024
 MAX_FIND_SECONDS = 2.5
 MAX_FIND_HITS = 50
-MAX_OVERVIEW_RECORDS = 200000
-MAX_OVERVIEW_BYTES = 64 * 1024 * 1024
-MAX_OVERVIEW_SECONDS = 4.0
+# 概览/会话改为增量缓存后，正常情况下不再截断。下面的大预算是「缓存缺失或
+# 大量文件同时变化时一次性重建」的保护上限，远大于实际归档规模，避免再出现
+# 因 64MiB 预算而「统计已截断」的情况。
+MAX_REBUILD_RECORDS = 20_000_000
+MAX_REBUILD_BYTES = 8 * 1024 * 1024 * 1024
+MAX_REBUILD_SECONDS = 300.0
 MAX_SESSION_RECORDS = 5000
 MAX_SESSION_BYTES = 4 * 1024 * 1024
 MAX_SESSION_SECONDS = 0.8
@@ -307,8 +320,20 @@ def _as_size(value: Any) -> int:
 
 
 def _get_attachments(record: dict[str, Any]) -> list[Any]:
-    value = record.get("attachments")
-    return value if isinstance(value, list) else []
+    return visible_attachments(record)
+
+
+def _mark_remote_only(info: dict[str, Any], has_remote_url: bool) -> None:
+    """无本地可用文件但带 http(s) url 时，标记 remote 并把「文件缺失」改为远端。
+
+    旧记录里的假路径（如 ``/AstrBot/<resource_id>``）文件必然不存在，但 url
+    可能仍可下载；此时不应显示「本地文件已不存在」，而应展示远端链接。
+    """
+    if not has_remote_url:
+        return
+    info["remote"] = True
+    if info.get("reason") in ("no_path", "not_found", "not_file", "invalid_path"):
+        info["reason"] = "remote_only"
 
 
 def resolve_attachment(
@@ -347,16 +372,21 @@ def resolve_attachment(
     kind = str(item.get("kind") or "").strip().lower() or "unknown"
     name = str(item.get("name") or "").strip()
     file_value = str(item.get("file") or "").strip()
+    raw_url = item.get("url")
+    url_value = raw_url.strip() if isinstance(raw_url, str) else ""
+    has_remote_url = _is_http_url(url_value)
 
     info: dict[str, Any] = {
         "index": index,
         "kind": kind,
         "name": name,
         "file": file_value,
+        "url": url_value,
         "size": declared_size,
         "source": source,
         "sha256": str(sha256 or "").strip(),
         "available": False,
+        "remote": False,
         "reason": "",
         "mime": "",
         "is_image": kind == "image",
@@ -366,37 +396,45 @@ def resolve_attachment(
 
     if not raw_text:
         info["reason"] = "no_path"
+        _mark_remote_only(info, has_remote_url)
         return info
     if "\x00" in raw_text:
         info["reason"] = "invalid_path"
+        _mark_remote_only(info, has_remote_url)
         return info
     candidate = Path(raw_text)
     if not candidate.is_absolute():
         info["reason"] = "invalid_path"
+        _mark_remote_only(info, has_remote_url)
         return info
     if any(part == ".." for part in candidate.parts):
         info["reason"] = "invalid_path"
+        _mark_remote_only(info, has_remote_url)
         return info
 
     try:
         resolved = candidate.resolve(strict=False)
     except OSError:
         info["reason"] = "invalid_path"
+        _mark_remote_only(info, has_remote_url)
         return info
 
     if source == "archive_path":
         archive_roots = [root / "messages", root / "media"]
         if not any(_is_within(resolved, archive_root) for archive_root in archive_roots):
             info["reason"] = "outside_archive"
+            _mark_remote_only(info, has_remote_url)
             return info
 
     try:
         if not resolved.is_file():
             info["reason"] = "not_found" if not resolved.exists() else "not_file"
+            _mark_remote_only(info, has_remote_url)
             return info
         stat = resolved.stat()
     except OSError:
         info["reason"] = "not_found"
+        _mark_remote_only(info, has_remote_url)
         return info
 
     info["available"] = True
@@ -456,6 +494,8 @@ def _public_record(
     types_value = record.get("types")
     types = [str(item) for item in types_value] if isinstance(types_value, list) else []
     extra = record.get("extra")
+    archive_event = record.get("archive_event")
+    raw_event = record.get("raw_event")
     return {
         "ref": ref,
         "at": str(record.get("at") or ""),
@@ -465,12 +505,16 @@ def _public_record(
         "scope": scope,
         "sender_id": str(record.get("sender_id") or ""),
         "sender_name": str(record.get("sender_name") or ""),
+        "group_name": str(record.get("group_name") or ""),
         "message_id": str(record.get("message_id") or ""),
         "text": str(record.get("text") or ""),
         "direction": str(record.get("direction") or ""),
         "at_bot": bool(record.get("at_bot")),
         "types": types,
         "attachments": attachments,
+        "archive_event": archive_event if isinstance(archive_event, dict) and archive_event else None,
+        "raw_event": raw_event if isinstance(raw_event, (dict, list)) else None,
+        # 旧记录可能有 ``extra``（历史版本写入的事件元数据），原样只读返回。
         "extra": extra if isinstance(extra, dict) else None,
     }
 
@@ -509,23 +553,8 @@ def _is_private_scope(scope: str) -> bool:
 
 
 def _record_chat_name(record: dict[str, Any]) -> str:
-    for key in _NAME_KEYS:
-        value = record.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()[:120]
-    extra = record.get("extra")
-    if isinstance(extra, dict):
-        for key in _NAME_KEYS:
-            value = extra.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()[:120]
-        event = extra.get("golem_event")
-        if isinstance(event, dict):
-            for key in _NAME_KEYS:
-                value = event.get(key)
-                if isinstance(value, str) and value.strip():
-                    return value.strip()[:120]
-    return ""
+    """从记录里读取可读群名（复用统计缓存模块里的通用实现）。"""
+    return _record_chat_name_impl(record)
 
 
 def _index_scope_label(names: dict[str, str] | None, scope: str) -> str:
@@ -581,72 +610,138 @@ def _session_label_scan(
     return "", ""
 
 
+def _new_rebuild_budget() -> dict[str, Any]:
+    """统计重建保护预算（远大于实际规模，正常不会触发，仅防止一次性超大重扫）。"""
+    return {
+        "records": 0,
+        "bytes": 0,
+        "max_records": MAX_REBUILD_RECORDS,
+        "max_bytes": MAX_REBUILD_BYTES,
+        "deadline": time.monotonic() + MAX_REBUILD_SECONDS,
+        "truncated": False,
+        "reason": "",
+    }
+
+
+def _rebuild_exhausted(budget: dict[str, Any], upcoming_bytes: int) -> str:
+    """返回耗尽原因（records/bytes/time）；未耗尽返回空串。"""
+    if budget["truncated"]:
+        return budget["reason"] or "records"
+    if budget["records"] >= budget["max_records"]:
+        return "records"
+    if budget["bytes"] + int(upcoming_bytes) > budget["max_bytes"]:
+        return "bytes"
+    if time.monotonic() > budget["deadline"]:
+        return "time"
+    return ""
+
+
+def _resolve_day_entry(
+    cache: Any,
+    scope: str,
+    day: str,
+    path: Path,
+    budget: dict[str, Any],
+) -> tuple[dict[str, Any], int]:
+    """取某 day 文件的统计条目：size/mtime 命中则复用，否则受预算约束重扫单文件。
+
+    返回 ``(entry, size)``；文件无法 stat 时抛 OSError，由调用方跳过。
+    """
+    stat = path.stat()
+    size = int(stat.st_size)
+    mtime_ns = int(stat.st_mtime_ns)
+    entry = cache.get_cached(scope, day, size=size, mtime_ns=mtime_ns)
+    if entry is not None:
+        return entry, size
+    reason = _rebuild_exhausted(budget, size)
+    if reason:
+        budget["truncated"] = True
+        if not budget["reason"]:
+            budget["reason"] = reason
+        stale = cache.get_stale(scope, day)
+        if stale is not None:
+            return stale, size
+        return _empty_stats_entry(size=size, mtime_ns=mtime_ns), size
+    entry = cache.scan_and_store(scope, day, path, size=size, mtime_ns=mtime_ns)
+    budget["bytes"] += size
+    budget["records"] += int(entry.get("records", 0))
+    return entry, size
+
+
+def _resolve_scope_label(
+    scope: str,
+    days: list[str],
+    entries_by_day: dict[str, dict[str, Any]],
+    names: dict[str, str] | None,
+) -> tuple[str, str]:
+    """会话可读标签：最新记录群名 → scope_names 索引 → 私聊发送者名。"""
+    for day in reversed(days):
+        entry = entries_by_day.get(day)
+        if entry and entry.get("label"):
+            return str(entry["label"]), "record_name"
+    index_label = _index_scope_label(names, scope)
+    if index_label:
+        return index_label, "scope_names"
+    if _is_private_scope(scope):
+        for day in reversed(days):
+            entry = entries_by_day.get(day)
+            if entry and entry.get("sender_name"):
+                return str(entry["sender_name"]), "sender_name"
+    return "", ""
+
+
 def _scan_scope_summary(
     data_dir: str | Path,
     scope: str,
     *,
     names: dict[str, str] | None = None,
-    max_records: int = MAX_SESSION_RECORDS,
-    max_bytes: int = MAX_SESSION_BYTES,
-    seconds: float = MAX_SESSION_SECONDS,
+    cache: Any = None,
+    budget: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     root = Path(data_dir) / "messages"
     days = list_days(root, scope)
     if names is None:
         names = read_scope_names(root)
-    budget = _new_budget(max_records, max_bytes, seconds)
+    if cache is None:
+        cache = get_stats_cache(root)
+    if budget is None:
+        budget = _new_rebuild_budget()
     started = time.monotonic()
-    record_label = ""
-    sender_name = ""
-    messages = 0
-    attachments = 0
-    latest_at = ""
-    # 新的一天优先扫描；同一天内以最后出现的记录群名为最新。
-    for day in reversed(days):
-        day_label = ""
-        day_sender = ""
-        for record in _iter_budgeted(day_path(root, scope, day), budget):
-            messages += 1
-            if not latest_at:
-                latest_at = str(record.get("at") or "")
-            name = _record_chat_name(record)
-            if name:
-                day_label = name
-            elif (
-                _is_private_scope(scope)
-                and str(record.get("direction") or "").lower() != "out"
-            ):
-                sender = str(record.get("sender_name") or "").strip()
-                if sender and sender != "机器人":
-                    day_sender = sender[:80]
-            attachments += len(_get_attachments(record))
-        if not record_label and day_label:
-            record_label = day_label
-        if not sender_name and day_sender:
-            sender_name = day_sender
-        if budget["truncated"]:
-            break
-    label = ""
-    label_source = ""
-    if record_label:
-        label, label_source = record_label, "record_name"
-    else:
-        index_label = _index_scope_label(names, scope)
-        if index_label:
-            label, label_source = index_label, "scope_names"
-        elif sender_name:
-            label, label_source = sender_name, "sender_name"
+    entries_by_day: dict[str, dict[str, Any]] = {}
     files = 0
     total_bytes = 0
+    messages = 0
+    attachments = 0
     for day in days:
+        path = day_path(root, scope, day)
         try:
-            path = day_path(root, scope, day)
-            if path.is_file():
-                files += 1
-                total_bytes += path.stat().st_size
+            entry, size = _resolve_day_entry(cache, scope, day, path, budget)
         except OSError:
             continue
-    scan = _budget_summary(budget, started)
+        files += 1
+        total_bytes += size
+        entries_by_day[day] = entry
+        messages += int(entry.get("records", 0))
+        attachments += int(entry.get("attachments", 0))
+    latest_at = ""
+    for day in reversed(days):
+        entry = entries_by_day.get(day)
+        if entry and int(entry.get("records", 0)) > 0 and entry.get("latest_at"):
+            latest_at = str(entry["latest_at"])
+            break
+    label, label_source = _resolve_scope_label(scope, days, entries_by_day, names)
+    try:
+        cache.drop_missing(scope, set(days))
+    except Exception:  # noqa: BLE001 - 缓存清理失败不影响展示
+        pass
+    scan = {
+        "records": messages,
+        "bytes": total_bytes,
+        "days": files,
+        "truncated": bool(budget["truncated"]),
+        "truncated_reason": budget["reason"],
+        "elapsed_ms": int((time.monotonic() - started) * 1000),
+    }
     return {
         "id": scope,
         "label": label,
@@ -659,7 +754,7 @@ def _scan_scope_summary(
         "latest_at": latest_at,
         "message_count": messages,
         "attachment_count": attachments,
-        "counts_truncated": bool(scan["truncated"]),
+        "counts_truncated": bool(budget["truncated"]),
         "scan": scan,
     }
 
@@ -667,10 +762,18 @@ def _scan_scope_summary(
 def list_sessions(data_dir: str | Path) -> dict[str, Any]:
     root = Path(data_dir) / "messages"
     names = read_scope_names(root)
+    cache = get_stats_cache(root)
+    budget = _new_rebuild_budget()
     sessions = [
-        _scan_scope_summary(data_dir, scope, names=names)
+        _scan_scope_summary(
+            data_dir, scope, names=names, cache=cache, budget=budget
+        )
         for scope in list_scopes(root)
     ]
+    try:
+        cache.flush()  # 顺带把采集期间的增量计数持久化
+    except Exception:  # noqa: BLE001 - 落盘失败不影响展示
+        pass
     sessions.sort(key=lambda row: (row["latest_day"], row["id"]), reverse=True)
     return {"sessions": sessions, "total": len(sessions)}
 
@@ -900,11 +1003,8 @@ def archive_overview(
     media_files, media_bytes = _count_media_dir(root / "media")
     scopes = list_scopes(messages_root)
     names = read_scope_names(messages_root)
-    media_budget = _new_budget(
-        MAX_OVERVIEW_RECORDS,
-        MAX_OVERVIEW_BYTES,
-        MAX_OVERVIEW_SECONDS,
-    )
+    cache = get_stats_cache(messages_root)
+    budget = _new_rebuild_budget()
     started = time.monotonic()
     total_records = 0
     total_attachments = 0
@@ -917,58 +1017,36 @@ def archive_overview(
         total_bytes = 0
         scope_records = 0
         scope_attachments = 0
-        scope_truncated = False
-        scope_label = ""
-        label_source = ""
-        scope_sender = ""
+        scope_with_attachments = 0
+        entries_by_day: dict[str, dict[str, Any]] = {}
         for day in days:
             path = day_path(messages_root, scope, day)
             try:
-                size = path.stat().st_size if path.is_file() else 0
+                entry, size = _resolve_day_entry(cache, scope, day, path, budget)
             except OSError:
-                size = 0
+                continue
             files += 1
             total_bytes += size
+            entries_by_day[day] = entry
+            scope_records += int(entry.get("records", 0))
+            scope_attachments += int(entry.get("attachments", 0))
+            scope_with_attachments += int(entry.get("with_attachments", 0))
             day_row = day_rollup.setdefault(
                 day, {"day": day, "scopes": 0, "files": 0, "bytes": 0}
             )
             day_row["scopes"] += 1
             day_row["files"] += 1
             day_row["bytes"] += size
-            if media_budget["truncated"]:
-                scope_truncated = True
-                continue
-            media_budget["days"] += 1
-            for record in _iter_budgeted(path, media_budget):
-                total_records += 1
-                scope_records += 1
-                attachments = len(_get_attachments(record))
-                if attachments:
-                    total_attachments += attachments
-                    scope_attachments += attachments
-                    with_attachments += 1
-                name = _record_chat_name(record)
-                if name:
-                    scope_label = name
-                    label_source = "record_name"
-                elif (
-                    not scope_label
-                    and not scope_sender
-                    and _is_private_scope(scope)
-                    and str(record.get("direction") or "").lower() != "out"
-                ):
-                    sender = str(record.get("sender_name") or "").strip()
-                    if sender and sender != "机器人":
-                        scope_sender = sender[:80]
-                if media_budget["truncated"]:
-                    scope_truncated = True
-                    break
-        if not scope_label:
-            index_label = _index_scope_label(names, scope)
-            if index_label:
-                scope_label, label_source = index_label, "scope_names"
-            elif scope_sender:
-                scope_label, label_source = scope_sender, "sender_name"
+        try:
+            cache.drop_missing(scope, set(days))
+        except Exception:  # noqa: BLE001 - 缓存清理失败不影响展示
+            pass
+        total_records += scope_records
+        total_attachments += scope_attachments
+        with_attachments += scope_with_attachments
+        scope_label, label_source = _resolve_scope_label(
+            scope, days, entries_by_day, names
+        )
         by_scope.append(
             {
                 "scope": scope,
@@ -979,11 +1057,39 @@ def archive_overview(
                 "bytes": total_bytes,
                 "records": scope_records,
                 "attachments": scope_attachments,
-                "truncated": scope_truncated,
+                "truncated": False,
             }
         )
-    scan = _budget_summary(media_budget, started)
+    scan = {
+        "records": total_records,
+        "bytes": budget["bytes"],
+        "days": sum(row["days"] for row in by_scope),
+        "truncated": bool(budget["truncated"]),
+        "truncated_reason": budget["reason"],
+        "elapsed_ms": int((time.monotonic() - started) * 1000),
+    }
     by_day = [day_rollup[key] for key in sorted(day_rollup)]
+    try:
+        cache.flush()  # 顺带把采集期间的增量计数持久化
+    except Exception:  # noqa: BLE001 - 落盘失败不影响展示
+        pass
+    size_guard = check_size_guard(
+        root,
+        size_warn_bytes=(
+            settings.size_warn_mb * 1024 * 1024 if settings is not None else 2048 * 1024 * 1024
+        ),
+        disk_warn_percent=(
+            settings.size_warn_disk_percent if settings is not None else 80
+        ),
+        retention_days=(settings.retention_days if settings is not None else 0),
+        retention_auto=(settings.retention_auto if settings is not None else False),
+        retention_auto_dry_run=(
+            settings.retention_auto_dry_run if settings is not None else False
+        ),
+    )
+    contract = verify_read_contract(
+        root, max_records=5000, max_bytes=4 * 1024 * 1024, max_seconds=0.8
+    )
     return {
         "stats": stats,
         "media": {
@@ -997,6 +1103,8 @@ def archive_overview(
             "with_attachments": with_attachments,
         },
         "scan": scan,
+        "size_guard": size_guard,
+        "contract": contract,
         "capture_enabled": bool(settings.capture_enabled) if settings is not None else None,
         "data_dir": str(settings.data_dir if settings is not None else root),
         "messages_dir": str(messages_root),
@@ -1013,6 +1121,20 @@ def archive_overview(
 # ---------- 消息分页与关键字过滤 ----------
 
 
+def _iter_short_strings(value: Any, *, depth: int, limit: int = 4) -> Iterator[str]:
+    if depth > limit:
+        return
+    if isinstance(value, str):
+        yield value[:500]
+        return
+    if isinstance(value, dict):
+        for item in list(value.values())[:32]:
+            yield from _iter_short_strings(item, depth=depth + 1, limit=limit)
+    elif isinstance(value, (list, tuple)):
+        for item in list(value)[:16]:
+            yield from _iter_short_strings(item, depth=depth + 1, limit=limit)
+
+
 def _matches_query(record: dict[str, Any], needle: str) -> bool:
     haystacks = [
         str(record.get("text") or ""),
@@ -1025,6 +1147,20 @@ def _matches_query(record: dict[str, Any], needle: str) -> bool:
             haystacks.append(str(item.get("name") or ""))
             haystacks.append(str(item.get("file") or ""))
             haystacks.append(str(item.get("kind") or ""))
+    archive_event = record.get("archive_event")
+    if isinstance(archive_event, dict):
+        # 平台中立的 archive_event 常见文本字段与嵌套短字符串都可参与搜索。
+        for key in ("text", "notice_text", "recalled_text", "target_message_id", "kind"):
+            value = archive_event.get(key)
+            if isinstance(value, str):
+                haystacks.append(value)
+        for value in _iter_short_strings(archive_event, depth=0):
+            haystacks.append(value)
+    extra = record.get("extra")
+    if isinstance(extra, dict):
+        # 旧数据 ``extra`` 里的通用字符串字段也参与搜索，不做平台专属分支。
+        for value in _iter_short_strings(extra, depth=0):
+            haystacks.append(value)
     for value in haystacks:
         if value and needle in value.casefold():
             return True
@@ -1086,7 +1222,9 @@ def list_messages(
         )
         started = time.monotonic()
         needle = query.casefold()
-        matches: list[dict[str, Any]] = []
+        # 只暂存命中的原始记录与位置，先计数/切片，再对当前页构建 _public_record，
+        # 避免为未展示的命中项逐个解析附件/stat 文件。
+        matches: list[tuple[dict[str, Any], str, int]] = []
         for current_day in days:
             if budget["truncated"]:
                 break
@@ -1097,20 +1235,23 @@ def list_messages(
             ref = 0
             for record in _iter_budgeted(path, budget):
                 if _matches_query(record, needle):
-                    matches.append(
-                        _public_record(
-                            root,
-                            record,
-                            ref=ref,
-                            scope=scope_text,
-                            day=current_day,
-                        )
-                    )
+                    matches.append((record, current_day, ref))
                 ref += 1
         if sort_order == "desc":
             matches.reverse()
         total = len(matches)
-        page = matches[page_offset : page_offset + page_limit]
+        page = [
+            _public_record(
+                root,
+                record,
+                ref=ref,
+                scope=scope_text,
+                day=record_day,
+            )
+            for record, record_day, ref in matches[
+                page_offset : page_offset + page_limit
+            ]
+        ]
         scan = _budget_summary(budget, started)
         return {
             "scope": scope_text,
@@ -1137,28 +1278,29 @@ def list_messages(
     day_text = validate_day(day)
     path = day_path(messages_root, scope_text, day_text)
     exists = path.is_file()
-    records: list[dict[str, Any]] = []
     started = time.monotonic()
     scanned_bytes = 0
+    entries: list[tuple[int, dict[str, Any]]] = []
     if exists:
         for ref, record in enumerate(iter_records(messages_root, scope_text, day_text)):
-            records.append(
-                _public_record(
-                    root,
-                    record,
-                    ref=ref,
-                    scope=scope_text,
-                    day=day_text,
-                )
-            )
+            entries.append((ref, record))
         try:
             scanned_bytes = path.stat().st_size
         except OSError:
             scanned_bytes = 0
     if sort_order == "desc":
-        records.reverse()
-    total = len(records)
-    page = records[page_offset : page_offset + page_limit]
+        entries.reverse()
+    total = len(entries)
+    page = [
+        _public_record(
+            root,
+            record,
+            ref=ref,
+            scope=scope_text,
+            day=day_text,
+        )
+        for ref, record in entries[page_offset : page_offset + page_limit]
+    ]
     return {
         "scope": scope_text,
         "day": day_text,
@@ -1298,7 +1440,7 @@ def inline_attachment(
     meta = public_attachment(info)
     result: dict[str, Any] = {"attachment": meta, "inline": None, "inline_error": ""}
     if not info["available"]:
-        result["inline_error"] = "文件不可用"
+        result["inline_error"] = "远端媒体（未归档），请用链接查看" if info.get("remote") else "文件不可用"
         return result
     path: Path | None = info["_path"]
     if path is None or not info["is_image"]:
@@ -1522,7 +1664,8 @@ class ArchiveWebAPI:
         try:
             settings = self._settings()
             memory_data = _plugin_data_dir_for(self.plugin, "memory_person")
-            data = archive_overview(
+            data = await asyncio.to_thread(
+                archive_overview,
                 settings.data_dir,
                 settings=settings,
                 memory_plugin_data=memory_data,
@@ -1537,7 +1680,7 @@ class ArchiveWebAPI:
         if denied is not None:
             return denied
         try:
-            data = list_sessions(self._settings().data_dir)
+            data = await asyncio.to_thread(list_sessions, self._settings().data_dir)
             data["isAdmin"] = self._is_admin_user()
             return json_response(data)
         except Exception as exc:  # noqa: BLE001
@@ -1548,7 +1691,9 @@ class ArchiveWebAPI:
         if denied is not None:
             return denied
         try:
-            data = day_summaries(self._data_dir(), self._query("scope"))
+            data = await asyncio.to_thread(
+                day_summaries, self._data_dir(), self._query("scope")
+            )
             data["isAdmin"] = self._is_admin_user()
             return json_response(data)
         except Exception as exc:  # noqa: BLE001
@@ -1559,7 +1704,8 @@ class ArchiveWebAPI:
         if denied is not None:
             return denied
         try:
-            data = list_messages(
+            data = await asyncio.to_thread(
+                list_messages,
                 self._data_dir(),
                 scope=self._query("scope"),
                 day=self._query("day"),
@@ -1580,7 +1726,8 @@ class ArchiveWebAPI:
         if denied is not None:
             return denied
         try:
-            data = find_messages(
+            data = await asyncio.to_thread(
+                find_messages,
                 self._data_dir(),
                 q=self._query("q"),
                 scope=self._query("scope") or None,
@@ -1601,14 +1748,19 @@ class ArchiveWebAPI:
             day_text = validate_day(self._query("day"))
             ref = validate_ref(self._query("ref"))
             index = validate_index(self._query("idx", 0))
-            record, _ = _record_at(self._data_dir(), scope_text, day_text, ref)
+            data_dir = self._data_dir()
+            record, _ = await asyncio.to_thread(
+                _record_at, data_dir, scope_text, day_text, ref
+            )
             inline = str(self._query("inline", "") or "").strip().lower() in (
                 "1",
                 "true",
                 "yes",
             )
             if not inline:
-                info = resolve_attachment(self._data_dir(), record, index)
+                info = await asyncio.to_thread(
+                    resolve_attachment, data_dir, record, index
+                )
                 return json_response(
                     {
                         "attachment": public_attachment(info),
@@ -1620,7 +1772,9 @@ class ArchiveWebAPI:
                 "false",
                 "no",
             )
-            data = inline_attachment(self._data_dir(), record, index, thumb=thumb)
+            data = await asyncio.to_thread(
+                inline_attachment, data_dir, record, index, thumb=thumb
+            )
             data["isAdmin"] = self._is_admin_user()
             return json_response(data)
         except Exception as exc:  # noqa: BLE001
@@ -1635,8 +1789,11 @@ class ArchiveWebAPI:
             day_text = validate_day(self._query("day"))
             ref = validate_ref(self._query("ref"))
             index = validate_index(self._query("idx", 0))
-            record, _ = _record_at(self._data_dir(), scope_text, day_text, ref)
-            info = resolve_attachment(self._data_dir(), record, index)
+            data_dir = self._data_dir()
+            record, _ = await asyncio.to_thread(
+                _record_at, data_dir, scope_text, day_text, ref
+            )
+            info = await asyncio.to_thread(resolve_attachment, data_dir, record, index)
             if not info["available"] or info["_path"] is None:
                 return error_response("文件不可用", status_code=404)
             filename = safe_filename(info["display_name"] or info["_path"].name)
@@ -1657,12 +1814,59 @@ class ArchiveWebAPI:
         if denied is not None:
             return denied
         try:
-            data = export_day(
+            data = await asyncio.to_thread(
+                export_day,
                 self._data_dir(),
                 scope=self._query("scope"),
                 day=self._query("day"),
                 fmt=self._query("format", "jsonl"),
             )
+            return json_response(data)
+        except Exception as exc:  # noqa: BLE001
+            return self._error(exc)
+
+    async def api_refresh_names(self):
+        """管理员触发：从平台接口回填群会话名称（取不到保留原样）。"""
+        denied = self._guard(write=True)
+        if denied is not None:
+            return denied
+        try:
+            refresh = getattr(self.plugin, "refresh_group_names", None)
+            if not callable(refresh):
+                raise WebError("当前插件不支持刷新群名", 501)
+            raw_scope = str(self._query("scope", "") or "").strip()
+            scopes = [validate_scope(raw_scope)] if raw_scope else None
+            refresh_all = str(self._query("all", "") or "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+            data = await refresh(scopes=scopes, only_missing=not refresh_all)
+            if not isinstance(data, dict):
+                data = {"ok": True}
+            data["isAdmin"] = self._is_admin_user()
+            return json_response(data)
+        except Exception as exc:  # noqa: BLE001
+            return self._error(exc)
+
+    async def api_backfill_remote(self):
+        """管理员触发：把只有远端 URL、未入库的附件下载进归档并回写记录。"""
+        denied = self._guard(write=True)
+        if denied is not None:
+            return denied
+        try:
+            backfill = getattr(self.plugin, "backfill_remote_media", None)
+            if not callable(backfill):
+                raise WebError("当前插件不支持回填远端媒体", 501)
+            dry_run = str(self._query("dry_run", "") or "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+            data = await backfill(dry_run=dry_run)
+            if not isinstance(data, dict):
+                data = {"ok": True}
+            data["isAdmin"] = self._is_admin_user()
             return json_response(data)
         except Exception as exc:  # noqa: BLE001
             return self._error(exc)
@@ -1683,6 +1887,18 @@ def register_web_apis(plugin: Any, context: Any) -> None:
         (f"/{PLUGIN_NAME}/attachment", api.api_attachment, ["GET"], "归档：附件元数据/预览"),
         (f"/{PLUGIN_NAME}/download", api.api_download, ["GET"], "归档：附件下载"),
         (f"/{PLUGIN_NAME}/export", api.api_export, ["GET"], "归档：导出单日 JSON/JSONL"),
+        (
+            f"/{PLUGIN_NAME}/refresh_names",
+            api.api_refresh_names,
+            ["POST"],
+            "归档：回填会话群名",
+        ),
+        (
+            f"/{PLUGIN_NAME}/backfill_remote",
+            api.api_backfill_remote,
+            ["POST"],
+            "归档：回填远端未入库媒体",
+        ),
     ]
     for route, handler, methods, desc in routes:
         try:

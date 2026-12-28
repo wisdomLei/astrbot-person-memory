@@ -2,18 +2,22 @@
 
 本仓库包含两个配套的 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 插件：
 
-- **[`message_archive`](plugins/message_archive/README.md)**（0.2.1）：全量消息、媒体文件与合并转发索引归档。
-  监听所有入站消息（含非唤醒群消息、撤回等事件）与机器人出站回复，按会话/天落盘为 JSONL，
-  媒体按 sha256 去重归档。只落盘，不调用 LLM。
-- **[`memory_person`](plugins/memory_person/README.md)**（0.7.0）：长期记忆。读取 `message_archive`
+- **[`message_archive`](plugins/message_archive/README.md)**（0.4.5）：全量消息/事件、媒体文件与群名索引归档。
+  监听所有入站事件（含非唤醒群消息、撤回/通知/拍一拍等空消息链事件）与机器人出站回复，
+  按会话/天落盘为 JSONL，媒体按 sha256 去重归档（可配置下载只有远端 URL 的媒体入库）；
+  向 AI 注册只读归档查询工具并在 LLM 请求中注入近期撤回事件上下文；附带体积/磁盘护栏、
+  跨插件读取契约与只读 Dashboard 管理页。不调用 LLM、不做摘要。
+- **[`memory_person`](plugins/memory_person/README.md)**（0.9.0）：长期记忆。读取 `message_archive`
   的归档目录，每天离线抽取事实、合并实体档案、去重、关系边与证据复核（`corrected` 自动采纳
-  修正正文并保留 revision 可回滚）；提供按会话隔离的 `memory_search` / `memory_open` 工具、
+  修正正文并保留 revision 可回滚）；运行时 scope 默认使用与 UMO 解耦的稳定逻辑键
+  （`scope_mode=canonical`）；提供按会话隔离的 `memory_search` / `memory_open` 工具、
   Dashboard 管理页与记忆星系（支持概览/聚焦/聚类折叠/节点列表与 2D/社区分区视图）。
 
 > **隐私与数据提示（重要）**
 >
 > - `message_archive` 会把**所有群聊/私聊消息和本地可读的媒体文件以明文**保存在 AstrBot 的
->   `plugin_data` 目录下；默认**永久保留**，不会自动删除。请自行限制目录权限、做好备份与清理。
+>   `plugin_data` 目录下（采集时可能下载消息里只有远端 URL 的媒体入库，可在配置中关闭）；
+>   默认**永久保留**，不会自动删除。请自行限制目录权限、做好备份与清理。
 > - `memory_person` 的每日摘要会把当天消息发送给**你配置的 LLM provider**；摘要结果与记忆库
 >   同样以明文 markdown 存在本地。
 > - 归档与记忆数据默认位于 `AstrBot/data/plugin_data/message_archive/` 与
@@ -25,13 +29,20 @@
 
 ### message_archive
 
-- 全量入站/出站消息归档为按天 JSONL；保留文本、发送者、消息 ID、@ 状态、组件类型、群名、
-  撤回等事件元数据。
+- 全量入站事件/出站回复归档为按天 JSONL；保留文本、发送者、消息 ID、@ 状态、组件类型、
+  群名、附件元数据，以及有界脱敏的通用 `raw_event` 与平台中立的 `archive_event`
+  （撤回/通知/拍一拍等事件元数据；适配器可按通用约定填充）。
 - 媒体（图片/语音/视频/文件）按内容 sha256 去重复制到 `media/`，记录 `archive_path`、
-  `archive_sha256`、`archive_size`；不下载远端 URL。
-- 维护 `scope_names.json` 群名索引；支持旧 `memory_person` 消息副本与旧 `forward_records`
-  转发索引的幂等迁移。
-- 提供只读查询参考实现、一致性校验、可选的保留策略清理（默认永久保留）和只读 Dashboard 管理页。
+  `archive_sha256`、`archive_size`；可选下载只有远端 URL 的媒体入库（`media_fetch_remote_enabled`），
+  并支持旧记录远端媒体回填。
+- 维护 `scope_names.json` 群名索引：采集时记录群名、后台从平台接口补存，管理页/管理命令可刷新群名；
+  支持旧 `memory_person` 消息副本的幂等迁移。
+- AI 归档查询工具（`archive_search_messages` / `archive_get_message` / `archive_recent_messages`，
+  默认只查当前会话、可按配置允许跨会话；图片可按消息 ID 返回）；在 LLM 请求中注入近期撤回事件
+  上下文（有界、会话隔离、30 分钟 TTL）。
+- 体积/磁盘占用护栏（超阈值只告警不删除）、跨插件只读读取契约（启动写 `schema.json` 版本标记，
+  校验必需列）、增量统计缓存、一致性校验、可选保留策略清理（默认永久保留，支持自动清理只干跑）
+  与只读 Dashboard 管理页。
 - 管理命令：`/archive_status`、`/archive_check`、`/archive_prune [天数] [--apply]`。
 
 ### memory_person
@@ -41,9 +52,14 @@
 - 每日摘要（默认 04:00，可配置）：抽取原子事实 → 实体消解 → 合并档案 → 去重 → 写记忆点 →
   关系边 → 证据复核；`corrected`（正文与证据矛盾）自动采纳修正正文并保留修订可回滚；
   合并/去重前自动备份，可用 `/memory_undo` 撤销。
+- 稳定逻辑 scope（默认 `scope_mode=canonical`）：群聊为 `<platform_id>:group:<群号>`、私聊为
+  `<platform_id>:private:<用户ID>`，与 AstrBot `unique_session` 下的 UMO 变化解耦；旧 UMO
+  数据按逻辑会话等价回退读取并幂等迁移，设 `scope_mode=umo` 可完全沿用旧行为。
 - 检索打分与提示词引导参考作者本人项目 `wx-bot`；默认只提供工具与系统提示引导，不注入条目，
   可通过 `inject_count` / `inject_budget_chars` 开启受限注入。
-- Dashboard 管理页：scope 开关、搜索、正文编辑、归档/恢复、永久删除、修订回滚、合并、复核。
+- Dashboard 管理页：scope 开关、搜索、正文编辑、归档/恢复、永久删除、修订回滚、合并、复核；
+  前端性能优化与页内对话框/提示（不依赖原生弹窗）；预览服务写操作使用隔离的持久化覆盖层
+  （带 TTL，不污染只读快照）。
 - 记忆星系：three.js + 3d-force-graph 本地 vendor（另含独立 Canvas 2D 视图），支持
   星系/聚焦/时间线/健康视图、默认概览与完整图谱切换、1/2 跳聚焦、聚类折叠、节点列表与
   社区分区布局；顶部筛选/工具条默认折叠并记忆状态，参与者 chip 可定位对应人物档案，
@@ -66,20 +82,22 @@
 <archive_data>/messages/<hex(scope)>/<YYYY-MM-DD>.jsonl   # 消息记录（只读契约）
 <archive_data>/media/<sha 前两位>/<sha256><ext>           # 媒体文件（内容寻址）
 <archive_data>/scope_names.json                           # scope → 群名索引
-<archive_data>/forward_records/<hex(scope)>.json          # 合并转发索引约定
+<archive_data>/schema.json                                # 跨插件读取契约版本标记
 ```
 
 - `scope` 是 AstrBot 的 `unified_msg_origin`（`platform:message_type:session_id`），目录名是
   UTF-8 hex；日期按宿主本地时区的自然日切分。
 - 消息每行一条 JSON，字段包含 `at`、`ts`、`day`、`scope`、`sender_id`、`sender_name`、
   `message_id`、`text`、`direction`、`at_bot`、`types`，以及 `attachments`、可选 `group_name`、
-  `extra`。完整字段契约见 [`plugins/message_archive/README.md`](plugins/message_archive/README.md)。
+  `raw_event`、`archive_event`（旧记录可能带 `extra`）。完整字段契约见
+  [`plugins/message_archive/README.md`](plugins/message_archive/README.md)。
 - `attachments[i].archive_path` 是归档内媒体的绝对路径；旧记录没有该字段或为空串时，
   读取方回退组件原 `path`（仅兼容，不保证仍存在）。
 - `scope_names.json` 为 `scope -> {"name": "...", "updated_at": "..."}`；索引缺失/坏 JSON 时
   读取方回退“群 <短id>”/私聊短 id。
-- `forward_records/` 供合并转发索引使用（格式 `{"version":1,"scope":...,"entries":{...}}`），
-  由 `message_archive` 代管并兼容迁移旧目录；`memory_person` 保持目录约定兼容。
+- `schema.json` 由 `message_archive` 在启动时原子写出/确认（`schema_version` 与必需字段列表）；
+  读取方可据此判断归档格式版本，格式不兼容时 `/archive_status` 与管理页会给出明确告警。
+- `message_archive` 不再代管 `forward_records` 转发索引目录，也不再读写其它插件的数据目录。
 
 ### memory_person 的目录解析与覆盖
 
@@ -100,7 +118,9 @@
 
 | `memory_person` | `message_archive` | 说明 |
 | --- | --- | --- |
-| 0.7.0 | 0.2.1 | 当前配套版本：读取 `messages/`、媒体 `archive_path`、`scope_names.json`、兼容 `forward_records` 目录约定；含星系交互优化与 2D 连续时间带 |
+| 0.9.0 | 0.4.5 | 当前配套版本：稳定逻辑 scope（`scope_mode=canonical`）、预览写操作持久化、后端/前端优化；读取 `messages/`、媒体 `archive_path`、`scope_names.json`；兼容 `raw_event` / `archive_event` 与旧记录 |
+| 0.8.0 | 0.4.4 | 稳定逻辑 scope 与 `message_archive` 远端媒体/群名/AI 工具/护栏/读取契约；不含 0.9.0 的后端优化与预览持久化 |
+| 0.7.0 | 0.2.1 | 星系交互优化与 2D 连续时间带（不含稳定逻辑 scope） |
 | 0.6.0 | 0.2.1 | 同上（不含星系交互优化与 2D 连续时间带） |
 | 0.5.3 | 0.2.1 | 同上（不含星系降噪与复核自动采纳修正） |
 | 0.5.0–0.5.2 | 0.2.0 | 消息采集已迁到 `message_archive`；无 `group_name` / `scope_names.json` 时回退短 id |
@@ -131,7 +151,8 @@ AstrBot/data/plugins/
 3. 在 WebUI 打开两个插件的配置页按需调整参数（`message_archive` 默认即开启采集与媒体归档；
    `memory_person` 默认启用每日摘要，摘要模型可填 `digest_provider_id`，留空按宿主默认解析）。
 4. 首次使用时，为非 `legacy:` 的已有记忆会话自动开启摘要；新出现的会话默认不摘要，
-   需在记忆管理页或 `scope_enabled` 中开启。
+   需在记忆管理页或 `scope_enabled` 中开启。运行时 scope 默认使用稳定逻辑键
+   （`scope_mode=canonical`），旧 UMO 记忆会自动等价匹配并幂等迁移。
 
 配置项完整列表见各插件 README：
 [`memory_person` 配置](plugins/memory_person/README.md#配置项) /
@@ -139,10 +160,12 @@ AstrBot/data/plugins/
 
 ## 页面与使用
 
-- **消息归档管理页**（`message_archive` 插件页「消息归档」）：概览统计、会话列表、按天浏览
-  （默认最新在前）、全文过滤、按消息 ID 查找、附件预览/下载、单日导出（管理员）。
-- **记忆管理页**（`memory_person` 插件页「记忆」）：scope 列表与开关、搜索、条目正文编辑、
-  归档/恢复、永久删除、修订回滚、合并与复核。
+- **消息归档管理页**（`message_archive` 插件页「消息归档」）：概览统计（含体积/磁盘护栏与
+  跨插件读取契约状态）、会话列表（优先显示群名索引）、按天浏览（默认最新在前）、全文过滤、
+  按消息 ID 查找、附件预览/下载（远端媒体未入库时显示占位与链接）、事件记录通用展示、
+  单日导出（管理员），以及管理员「刷新群名」与「回填远端媒体」。
+- **记忆管理页**（`memory_person` 插件页「记忆」）：scope 列表与开关（兼容稳定逻辑键与旧 UMO）、
+  搜索、条目正文编辑、归档/恢复、永久删除、修订回滚、合并与复核。
 - **记忆星系**（记忆管理页右上角「打开记忆星系」）：3D 力导向图与独立 2D Canvas 视图展示会话、
   类型、实体与记忆点，默认概览并按需加载完整图谱；支持搜索、类型过滤、1/2 跳聚焦、聚类折叠、
   节点列表、自由/社区分区布局、时间线/健康视图、节点详情抽屉与审核队列；管理页可「在星系中
@@ -180,7 +203,7 @@ Python 3.11 / 3.12 上运行两套 pytest 与泄露扫描，不依赖任何私�
 ## 已知限制
 
 - **耦合**：两个插件通过文件目录/字段契约协作，版本不匹配或手动改动归档格式可能导致读取失败；
-  当前配套版本为 `memory_person 0.7.0` ↔ `message_archive 0.2.1`。
+  当前配套版本为 `memory_person 0.9.0` ↔ `message_archive 0.4.5`。
 - **平台版本**：仅支持 AstrBot `>=4.30,<5`，并依赖其插件页 Web API、事件钩子与 LLM 工具接口。
 - **星系的前端依赖**：记忆星系依赖仓库内 vendor 的 three.js / 3d-force-graph（约 1.4 MB），
   不联网加载 CDN；全量大图（数千节点）建议使用默认概览，避免一次拉取完整图谱。

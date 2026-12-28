@@ -11,6 +11,7 @@ Python 单测里直接使用；真正的 ``LLMClient`` 只调用 AstrBot 的公�
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 from typing import Any
@@ -211,13 +212,23 @@ class LLMClient:
         chat = getattr(provider, "text_chat", None)
         if not callable(chat):
             raise LLMError("provider 不支持 text_chat", retryable=False)
+        kwargs: dict[str, Any] = {
+            "prompt": user_prompt,
+            "system_prompt": system_prompt,
+            "contexts": [],
+        }
+        # 只有 provider 显式声明 temperature 参数时才透传：AstrBot 默认
+        # Provider.text_chat 只接受 **kwargs 且会忽略它，部分严格实现则会在
+        # 收到未知参数时抛 TypeError。
+        try:
+            parameters = inspect.signature(chat).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if "temperature" in parameters:
+            kwargs["temperature"] = temperature
         try:
             response = await asyncio.wait_for(
-                chat(
-                    prompt=user_prompt,
-                    system_prompt=system_prompt,
-                    contexts=[],
-                ),
+                chat(**kwargs),
                 timeout=timeout,
             )
         except asyncio.TimeoutError as exc:

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -168,14 +169,39 @@ def test_apply_review_corrected_falls_back_to_summary_patch(tmp_path):
         SCOPE,
         entry.id,
         "corrected",
-        summary_patch="摘要里的新正文",
+        summary_patch="新的摘要",
         reason="证据更正",
     )
-    assert updated.content == "摘要里的新正文"
+    # 只给 summary_patch 时只改摘要，不覆盖正文。
+    assert updated.summary == "新的摘要"
+    assert updated.content == "旧正文"
     assert updated.review == ""
     assert updated.review_patch == ""
     assert updated.review_note == "复核自动修正：证据更正"
+    assert updated.author == "review"
     assert store.revisions(SCOPE, entry.id)
+
+
+def test_apply_review_corrected_updates_content_and_summary_together(tmp_path):
+    store = MemoryStore(tmp_path / "memory")
+    entry = entity(
+        store,
+        "entry-a-000000000000000000",
+        "张三",
+        summary="旧摘要",
+        content="旧正文",
+    )
+    updated = store.apply_review(
+        SCOPE,
+        entry.id,
+        "corrected",
+        content_patch="新正文",
+        summary_patch="新摘要",
+        reason="证据更正",
+    )
+    assert updated.content == "新正文"
+    assert updated.summary == "新摘要"
+    assert len(store.revisions(SCOPE, entry.id)) == 1
 
 
 def test_apply_review_corrected_same_content_only_clears_state(tmp_path):
@@ -246,6 +272,148 @@ def test_review_queue_ranks_unverified_first():
     )
     queue = review_queue([fresh, checked, stale], now=now)
     assert [item.id for item in queue] == ["entry-stale-000000000000000", "entry-fresh-000000000000000"]
+
+
+class CapturingReviewLLM:
+    def __init__(self, verdict: dict):
+        self.verdict = verdict
+        self.tasks: list[dict] = []
+
+    async def ask_json(self, system, user, *, scope="", timeout=0, temperature=0):
+        self.tasks.append(json.loads(user))
+        return self.verdict
+
+
+class FakeMessages:
+    def __init__(self, days: dict[str, list[dict]]):
+        self.days = days
+
+    def read_day(self, scope: str, day):
+        return list(self.days.get(day, []))
+
+
+def test_review_evidence_reads_original_messages_from_archive(tmp_path):
+    store = MemoryStore(tmp_path / "memory")
+    entry = entity(
+        store,
+        "entry-a-000000000000000000",
+        "张三",
+        aliases=["小张"],
+        content="张三喜欢香薰",
+    )
+    point(store, "pt-20261201-abcdef123456", entry.id)
+    messages = FakeMessages(
+        {
+            "2026-12-01": [
+                {
+                    "at": "2026-12-01T10:00:00+08:00",
+                    "ts": 1.0,
+                    "message_id": "m-1",
+                    "sender_name": "张三",
+                    "text": "我喜欢香薰，每天都用。",
+                    "attachments": [
+                        {"kind": "image", "archive_path": "images/a.jpg"}
+                    ],
+                },
+                {
+                    "at": "2026-12-01T10:01:00+08:00",
+                    "ts": 2.0,
+                    "message_id": "m-2",
+                    "sender_name": "李四",
+                    "text": "今天天气不错。",
+                },
+                {
+                    "at": "2026-12-01T10:02:00+08:00",
+                    "ts": 3.0,
+                    "message_id": "m-3",
+                    "sender_name": "王五",
+                    "text": "小张说他很喜欢香薰。",
+                },
+            ]
+        }
+    )
+    llm = CapturingReviewLLM({"verdict": "consistent", "confidence": 0.9})
+    result = asyncio.run(run_review_scope(llm, store, SCOPE, messages=messages))
+    assert result["reviewed"] == 1
+    assert llm.tasks
+    evidence = llm.tasks[0]["evidence"]
+    assert [item["id"] for item in evidence] == ["m-1", "m-3"]
+    assert evidence[0]["attachments"] == ["images/a.jpg"]
+    assert evidence[0]["text"].startswith("我喜欢香薰")
+    assert all(item["id"] != "m-2" for item in evidence)
+
+
+def test_review_without_messages_degrades_to_points(tmp_path):
+    store = MemoryStore(tmp_path / "memory")
+    entry = entity(store, "entry-a-000000000000000000", "张三")
+    point(store, "pt-20261201-abcdef123456", entry.id)
+    llm = CapturingReviewLLM({"verdict": "consistent", "confidence": 0.9})
+    result = asyncio.run(run_review_scope(llm, store, SCOPE, messages=None))
+    assert result["reviewed"] == 1
+    task = llm.tasks[0]
+    assert task["evidence"] == []
+    assert len(task["points"]) == 1
+
+
+def test_review_no_evidence_unverified_has_cooldown(tmp_path):
+    now = datetime(2026, 12, 10, tzinfo=UTC)
+    entry = Entry(
+        id="entry-no-evidence-000000000",
+        kind="entity",
+        type="person",
+        name="甲",
+        review="unverified",
+        review_note=REVIEW_NO_EVIDENCE_NOTE,
+        checked_at=now,
+        updated_at=now,
+    )
+    # 冷却期内不再进入队列（不会占满 25 条）。
+    assert review_queue([entry], now=now + timedelta(days=3)) == []
+    # 超过冷却期后重新轮转到队列。
+    assert [item.id for item in review_queue([entry], now=now + timedelta(days=8))] == [
+        entry.id
+    ]
+    # 从未检查过的无证据 unverified 也先跳过，避免每轮重复写文件。
+    unchecked = Entry(
+        id="entry-unchecked-0000000000",
+        kind="entity",
+        type="person",
+        name="乙",
+        review="unverified",
+        review_note=REVIEW_NO_EVIDENCE_NOTE,
+        updated_at=now,
+    )
+    assert review_queue([unchecked], now=now) == []
+
+
+def test_review_cooldown_expiry_refreshes_checked_at_without_flagging(tmp_path):
+    store = MemoryStore(tmp_path / "memory")
+    entry = entity(store, "entry-a-000000000000000000", "张三")
+    first = store.mark_review(SCOPE, entry.id, "unverified", REVIEW_NO_EVIDENCE_NOTE)
+    # 把 checked_at 拨回 8 天前，模拟冷却期结束。
+    first.checked_at = datetime.now(UTC) - timedelta(days=8)
+    store.write_entry(SCOPE, first, keep_revision=False, write_log=False, touch_updated=False)
+
+    llm = ReviewLLM({"verdict": "consistent"})
+    result = asyncio.run(run_review_scope(llm, store, SCOPE))
+    assert result["flagged"] == 0
+    assert llm.calls == 0
+    refreshed = store.open(SCOPE, entry.id)
+    assert refreshed.checked_at is not None
+    assert refreshed.checked_at > first.checked_at
+
+
+def test_auto_merge_scope_backs_up_once_per_round(tmp_path):
+    store = MemoryStore(tmp_path / "memory")
+    entity(store, "entry-a1-00000000000000000", "张三", keys=["wxid_a"])
+    entity(store, "entry-a2-00000000000000000", "张三", keys=["wxid_a"])
+    entity(store, "entry-b1-00000000000000000", "李四", keys=["wxid_b"])
+    entity(store, "entry-b2-00000000000000000", "李四", keys=["wxid_b"])
+
+    merged = auto_merge_scope(store, SCOPE, now=datetime(2026, 12, 1, tzinfo=UTC))
+    assert len(merged) == 2
+    assert len(list_backups(store.root)) == 1
+    assert len(store.archives(SCOPE)) == 2
 
 
 def test_write_memory_on_legacy_entry_preserves_fields(legacy_root):

@@ -19,6 +19,11 @@ AstrBot、不读写真实数据。传入 ``--snapshot``（包含 ``memory_person
 assets，按真实插件的 API 路径返回图谱/列表数据；所有接口直接放行鉴权。
 默认端口 8790 被占用时自动顺延到下一个可用端口。
 
+预览里的编辑 / 归档 / 删除 / 合并 / 复核 / 链接 / 会话开关等写操作都是
+「草稿 / 预览态」，默认持久化到独立的预览覆盖层（JSON 原子写，带版本与时间戳、
+损坏降级与 TTL 清理），重启服务后仍在，且始终与正式记忆库物理隔离；可用
+``--state-dir`` 指定目录，``--no-persist`` 退回纯内存模式。
+
 视图入口与 ``galaxy.html`` 的 URL 参数一致：``?mode=2d|3d`` 切换 2D/3D，
 ``?layout=force|community`` 切换自由力导向 / 社区分区；
 ``/api/preview/options`` 会返回这些预置入口和合成数据集摘要。
@@ -28,7 +33,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import mimetypes
+import os
 import random
 import sys
 import threading
@@ -56,6 +63,11 @@ from memory.model import (  # noqa: E402
     Entry,
     Relation,
     format_time,
+    parse_time,
+)
+from memory.preview_overlay import (  # noqa: E402
+    DEFAULT_OVERLAY_TTL_SECONDS,
+    PreviewOverlayStore,
 )
 from memory.store import MemoryStore  # noqa: E402
 
@@ -73,7 +85,8 @@ TYPE_LABELS = {
 }
 RELATION_KINDS = ("同伴", "合作", "关联", "邻近")
 MAIN_SCOPE = "preview_demo:GroupMessage:demo-main"
-READ_ONLY_MESSAGE = "真实快照只读预览：修改仅在内存中模拟，不会写入快照目录"
+READ_ONLY_MESSAGE = "真实快照只读预览：修改只作为预览草稿保存，不会写入快照目录或正式记忆库"
+PREVIEW_OVERLAY_FILENAME = "preview_overlay.json"
 
 SCOPE_SPECS = (
     {
@@ -394,6 +407,10 @@ class PreviewState:
         now: datetime | None = None,
         *,
         snapshot: str | Path | None = None,
+        state_dir: str | Path | None = None,
+        overlay_ttl_seconds: float | None = DEFAULT_OVERLAY_TTL_SECONDS,
+        overlay_clock=None,
+        overlay_logger: logging.Logger | None = None,
     ) -> None:
         moment = now or datetime.now(UTC)
         self.now = moment if moment.tzinfo else moment.replace(tzinfo=UTC)
@@ -403,6 +420,7 @@ class PreviewState:
         self.snapshot_root: Path | None = None
         self.archive_dir: Path | None = None
         self._store: MemoryStore | None = None
+        self._overlay: PreviewOverlayStore | None = None
         if snapshot is not None:
             self._load_snapshot(snapshot)
         else:
@@ -427,6 +445,114 @@ class PreviewState:
         self._lock = threading.RLock()
         self._full: dict[str, dict] = {}
         self._overviews: dict[tuple[str, int], dict] = {}
+        if state_dir is not None:
+            self._setup_overlay(
+                state_dir,
+                ttl_seconds=overlay_ttl_seconds,
+                clock=overlay_clock,
+                logger=overlay_logger,
+            )
+
+    def _setup_overlay(
+        self,
+        state_dir: str | Path,
+        *,
+        ttl_seconds: float | None,
+        clock=None,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        """加载并应用预览覆盖层；覆盖层目录与正式记忆库物理隔离。"""
+        path = Path(state_dir) / PREVIEW_OVERLAY_FILENAME
+        source_key = self.mode
+        if self.mode == "snapshot" and self.snapshot_root is not None:
+            source_key = f"snapshot:{self.snapshot_root}"
+        overlay = PreviewOverlayStore(
+            path,
+            ttl_seconds=ttl_seconds,
+            now=self.now,
+            clock=clock,
+            source=source_key,
+            logger=logger,
+        )
+        self._overlay = overlay
+        self._apply_overlay()
+
+    def _apply_overlay(self) -> None:
+        overlay = self._overlay
+        if overlay is None:
+            return
+        for scope_id, info in overlay.created_scopes().items():
+            if scope_id not in self.scopes:
+                self.scopes[scope_id] = PreviewScope(
+                    id=scope_id,
+                    label=str(info.get("label") or scope_id),
+                    entries=[],
+                    enabled=bool(info.get("enabled", True)),
+                    read_only=self.read_only,
+                )
+        for scope_id, ps in self.scopes.items():
+            enabled = overlay.scope_enabled(scope_id)
+            if enabled is not None:
+                ps.enabled = enabled
+            overrides = overlay.entry_overrides(scope_id)
+            if not overrides:
+                continue
+            kept: list[Entry] = []
+            for entry in ps.entries:
+                override = overrides.get(entry.id)
+                if override is None:
+                    kept.append(entry)
+                    continue
+                if override.get("deleted"):
+                    continue
+                self._apply_entry_override(entry, override)
+                kept.append(entry)
+            ps.entries = kept
+
+    @staticmethod
+    def _apply_entry_override(entry: Entry, override: dict) -> None:
+        for key, value in (override.get("fields") or {}).items():
+            if key == "entity_ids":
+                entry.entity_ids = [str(item) for item in value] if isinstance(value, list) else []
+            elif hasattr(entry, key):
+                setattr(entry, key, value)
+        stamp = parse_time(str(override.get("entry_updated_at") or ""))
+        if stamp is not None:
+            entry.updated_at = stamp
+
+    def _persist_entry(self, scope_id: str, entry: Entry) -> None:
+        if self._overlay is None:
+            return
+        self._overlay.record_entry(
+            scope_id,
+            entry.id,
+            {
+                "content": entry.content,
+                "archived": bool(entry.archived),
+                "review": entry.review,
+                "review_note": entry.review_note,
+                "entity_ids": list(entry.entity_ids),
+                "merged_into": entry.merged_into,
+            },
+            entry_updated_at=entry.updated_at,
+        )
+
+    def _persist_deleted(self, scope_id: str, entry_id: str) -> None:
+        if self._overlay is None:
+            return
+        self._overlay.record_entry(scope_id, entry_id, None, deleted=True)
+
+    def _persist_scope(self, scope_id: str, enabled: bool, *, created: bool = False, label: str | None = None) -> None:
+        if self._overlay is None:
+            return
+        if created:
+            self._overlay.record_created_scope(scope_id, label or scope_id, enabled)
+        self._overlay.record_scope_enabled(scope_id, enabled)
+
+    def _overlay_summary(self) -> dict:
+        if self._overlay is None:
+            return {"enabled": False}
+        return self._overlay.stats()
 
     def _load_snapshot(self, snapshot: str | Path) -> None:
         """只读加载快照里的全部 memory_person scope。"""
@@ -536,6 +662,7 @@ class PreviewState:
                 "modes": ["3d", "2d"],
                 "layouts": ["force", "community"],
                 "scopeList": self._scope_rows(),
+                "overlay": self._overlay_summary(),
             }
             if main_graph is not None:
                 payload["mainNodes"] = len(main_graph.get("nodes") or [])
@@ -595,6 +722,7 @@ class PreviewState:
             "scopeList": self._scope_rows(),
             "presets": presets,
             "dataset": summary,
+            "overlay": self._overlay_summary(),
         }
 
     # ---------- management APIs ----------
@@ -718,12 +846,15 @@ class PreviewState:
                 if not target:
                     raise ValueError("缺少 scope")
                 ps = self.scopes.get(target)
+                created = False
                 if ps is None:
                     if self.read_only:
                         raise ValueError("真实快照只读预览：不能新增会话")
                     ps = PreviewScope(id=target, label="合成新会话", entries=[], enabled=True)
                     self.scopes[target] = ps
+                    created = True
                 ps.enabled = _as_bool(payload.get("enabled"), True)
+                self._persist_scope(target, ps.enabled, created=created, label=ps.label)
                 return done()
             ps = self.scopes.get(scope_id)
             if ps is None:
@@ -737,6 +868,7 @@ class PreviewState:
                     raise ValueError("待合并的档案不存在")
                 source.merged_into = target.id
                 self._invalidate(scope_id)
+                self._persist_entry(scope_id, source)
                 return done()
             entry = self._get_entry(scope_id, entry_id)
             if entry is None:
@@ -745,21 +877,25 @@ class PreviewState:
                 entry.content = str(payload.get("content") or "")
                 entry.updated_at = datetime.now(UTC)
                 self._invalidate(scope_id)
+                self._persist_entry(scope_id, entry)
                 return done({"entry": _entry_row(entry)})
             if action == "archive":
                 entry.archived = _as_bool(payload.get("archived"), False)
                 entry.updated_at = datetime.now(UTC)
                 self._invalidate(scope_id)
+                self._persist_entry(scope_id, entry)
                 return done({"entry": _entry_row(entry)})
             if action == "delete":
                 ps.entries = [item for item in ps.entries if item.id != entry_id]
                 self._invalidate(scope_id)
+                self._persist_deleted(scope_id, entry_id)
                 return done()
             if action == "review":
                 entry.review = str(payload.get("review") or "")
                 entry.review_note = str(payload.get("note") or "")
                 entry.updated_at = datetime.now(UTC)
                 self._invalidate(scope_id)
+                self._persist_entry(scope_id, entry)
                 return done({"entry": _entry_row(entry)})
             if action == "link":
                 entity_id = str(payload.get("entity") or "").strip()
@@ -770,6 +906,7 @@ class PreviewState:
                     entry.entity_ids.append(entity_id)
                 entry.updated_at = datetime.now(UTC)
                 self._invalidate(scope_id)
+                self._persist_entry(scope_id, entry)
                 return done({"entry": _entry_row(entry)})
         raise ValueError(f"未知操作：{action}")
 
@@ -971,6 +1108,28 @@ class PreviewHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
+def _default_overlay_dir(source: str | Path | None) -> Path:
+    """预览覆盖层的默认目录：优先环境变量，其次插件数据目录，最后用户目录。"""
+    env = os.environ.get("MEMORY_PERSON_PREVIEW_STATE")
+    if env:
+        return Path(env).expanduser()
+    if source:
+        try:
+            snapshot_root, _archive, store_root = resolve_snapshot_paths(source)
+        except (FileNotFoundError, ValueError):
+            snapshot_root = None
+            store_root = None
+        if snapshot_root is not None and store_root is not None:
+            # 放在插件数据目录下独立子目录里，绝不能落进正式 memory 库。
+            candidate = snapshot_root / "preview_state"
+            try:
+                candidate.resolve().relative_to(Path(store_root).resolve())
+            except ValueError:
+                return candidate
+            return Path(store_root).resolve().parent / "preview_state"
+    return Path.home() / ".astrbot" / "memory_person_preview"
+
+
 def create_server(
     host: str = "127.0.0.1",
     port: int = 0,
@@ -979,9 +1138,20 @@ def create_server(
     attempts: int = 20,
     warm: bool = True,
     snapshot: str | Path | None = None,
+    state_dir: str | Path | None = None,
+    overlay_ttl_seconds: float | None = DEFAULT_OVERLAY_TTL_SECONDS,
+    overlay_clock=None,
+    overlay_logger: logging.Logger | None = None,
 ) -> tuple[PreviewServer, int]:
     """绑定端口并返回 (server, actual_port)；port 被占用时顺延。"""
-    state = PreviewState(now, snapshot=snapshot)
+    state = PreviewState(
+        now,
+        snapshot=snapshot,
+        state_dir=state_dir,
+        overlay_ttl_seconds=overlay_ttl_seconds,
+        overlay_clock=overlay_clock,
+        overlay_logger=overlay_logger,
+    )
     if warm:
         # 预热主 scope 的完整图谱，避免页面第一次请求等待布局数据生成。
         state.scope_graph(state.main_scope)
@@ -1014,10 +1184,33 @@ def main(argv: list[str] | None = None) -> int:
         "--data-dir",
         help="memory_person 数据目录（只读；群名索引取同级 message_archive/）",
     )
+    parser.add_argument(
+        "--state-dir",
+        help=(
+            "预览草稿覆盖层目录（持久化编辑/归档等写操作，与正式记忆库隔离）；"
+            "默认见 --no-persist 说明，也可用环境变量 MEMORY_PERSON_PREVIEW_STATE 指定"
+        ),
+    )
+    parser.add_argument(
+        "--no-persist",
+        action="store_true",
+        help="关闭预览写操作的持久化，退回纯内存模式（重启即恢复原数据）",
+    )
+    parser.add_argument(
+        "--overlay-ttl-hours",
+        type=float,
+        default=DEFAULT_OVERLAY_TTL_SECONDS / 3600.0,
+        help="预览草稿覆盖层记录的过期小时数，默认 168（7 天）；<=0 表示不过期",
+    )
     args = parser.parse_args(argv)
     if args.snapshot and args.data_dir:
         parser.error("--snapshot 与 --data-dir 只能指定一个")
     source = args.snapshot or args.data_dir
+    if args.no_persist:
+        state_dir = None
+    else:
+        state_dir = args.state_dir or _default_overlay_dir(source)
+    overlay_ttl_seconds = max(0.0, float(args.overlay_ttl_hours)) * 3600.0
     try:
         server, actual_port = create_server(
             args.host,
@@ -1025,6 +1218,8 @@ def main(argv: list[str] | None = None) -> int:
             attempts=1 if args.port == 0 else 30,
             warm=not args.no_warm,
             snapshot=source,
+            state_dir=state_dir,
+            overlay_ttl_seconds=overlay_ttl_seconds,
         )
     except (OSError, ValueError) as exc:
         print(f"启动失败：{exc}", file=sys.stderr)
@@ -1043,6 +1238,15 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Preview options API:   {base}/api/preview/options", flush=True)
     print(f"Preview scopes:        {len(state.scopes)} ({state.mode})", flush=True)
     print(f"Main scope:            {state.main_scope}", flush=True)
+    overlay = state._overlay_summary()
+    if overlay.get("enabled"):
+        print(
+            f"Preview overlay:       {overlay.get('path')} "
+            f"(entries={overlay.get('entries')}, ttl={int(overlay.get('ttlSeconds') or 0)}s)",
+            flush=True,
+        )
+    else:
+        print("Preview overlay:       disabled (纯内存模式，重启即恢复)", flush=True)
     print("按 Ctrl+C 停止；后台运行时可直接结束该 python 进程。", flush=True)
     try:
         server.serve_forever(poll_interval=0.25)

@@ -15,6 +15,7 @@ from archive.query import (
     list_days,
     list_scopes,
     read_day,
+    record_attachment_paths,
     scope_dir,
     summary_by_day,
 )
@@ -132,6 +133,43 @@ def test_query_api_counts_and_search(tmp_path):
     assert stats["days"] == 1
     assert stats["files"] == 2
     assert stats["bytes"] > 0
+
+
+def test_day_counts_and_paths_ignore_legacy_emoji_attachment(tmp_path):
+    root = tmp_path / "messages"
+    store = MessageArchiveStore(root)
+    # 旧记录：Face 曾被误写成 kind=emoji 的伪附件（path 为空）。
+    store.append(
+        SCOPE,
+        record(
+            "m-emoji",
+            "[表情]",
+            attachments=[
+                {"kind": "emoji", "path": "", "file": "", "name": "", "size": 0, "id": 14}
+            ],
+        ),
+    )
+    store.append(
+        SCOPE,
+        record(
+            "m-img-emoji",
+            "[图片][表情]",
+            attachments=[
+                {"kind": "image", "path": "/tmp/pic.png", "file": "", "name": "", "size": 5},
+                {"kind": "emoji", "path": "", "file": "", "name": "", "size": 0, "id": 7},
+            ],
+        ),
+    )
+
+    counts = day_counts(root, SCOPE, "2026-12-01")
+    assert counts["total"] == 2
+    # 只有真实 image 计入；表情伪附件不计入附件数/含附件消息数。
+    assert counts["attachments"] == 1
+    assert counts["with_attachments"] == 1
+
+    records = {item["message_id"]: item for item in read_day(root, SCOPE, "2026-12-01")}
+    assert record_attachment_paths(records["m-emoji"]) == []
+    assert record_attachment_paths(records["m-img-emoji"]) == ["/tmp/pic.png"]
 
 
 def test_corrupt_lines_are_skipped(tmp_path):

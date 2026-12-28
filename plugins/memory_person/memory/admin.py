@@ -7,8 +7,10 @@ wx-bot 控制台实现。
 
 from __future__ import annotations
 
+import copy
 import json
-from datetime import datetime
+import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -23,7 +25,16 @@ from .model import (
     normalize_review,
     sanitize_id,
 )
-from .scope import validate_scope_value
+from .scope import (
+    SCOPE_MODE_CANONICAL,
+    SCOPE_MODE_UMO,
+    canonical_scope_key,
+    logical_group_id,
+    normalize_scope_key,
+    parse_scope,
+    scope_equivalent,
+    validate_scope_value,
+)
 from .store import MemoryStore
 
 DEFAULT_PAGE_SIZE = 50
@@ -34,6 +45,42 @@ MAX_REVISIONS_IN_DETAIL = 50
 
 class AdminError(ValueError):
     """管理页操作失败（参数或数据问题）。"""
+
+
+# 管理页读接口的服务端缓存：按 (store root, scope, version, 参数) 失效。
+# 写操作会 bump store 的 version，因此无需手工清理；缓存只限制条目数防止无限增长。
+_CACHE_LIMIT = 64
+_LIST_CACHE: dict[tuple, dict] = {}
+_GRAPH_CACHE: dict[tuple, dict] = {}
+_CACHE_LOCK = threading.Lock()
+
+
+def _root_key(store: MemoryStore) -> str:
+    try:
+        return str(store.root.resolve())
+    except OSError:
+        return str(store.root.absolute())
+
+
+def _cache_lookup(cache: dict[tuple, dict], key: tuple) -> dict | None:
+    with _CACHE_LOCK:
+        value = cache.get(key)
+        return copy.deepcopy(value) if value is not None else None
+
+
+def _cache_store(cache: dict[tuple, dict], key: tuple, value: dict) -> None:
+    with _CACHE_LOCK:
+        if key not in cache and len(cache) >= _CACHE_LIMIT:
+            cache.pop(next(iter(cache)))
+        # 存副本：调用方可能修改本次返回的对象。
+        cache[key] = copy.deepcopy(value)
+
+
+def clear_admin_caches() -> None:
+    """清空管理页读缓存（测试或配置热更新时可调用）。"""
+    with _CACHE_LOCK:
+        _LIST_CACHE.clear()
+        _GRAPH_CACHE.clear()
 
 
 def is_admin(username: str | None, admin_username: str | None) -> bool:
@@ -130,8 +177,8 @@ def _scope_identity(scope: str) -> tuple[str, str, str, bool] | None:
         text = text[len("legacy:") :].strip()
         if not text:
             return None
-    parts = text.split(":")
-    if len(parts) >= 3:
+    parts = text.split(":", 2)
+    if len(parts) == 3:
         platform = parts[0].strip()
         message_type = parts[1].strip().lower()
         session = parts[2].strip()
@@ -139,6 +186,7 @@ def _scope_identity(scope: str) -> tuple[str, str, str, bool] | None:
             return None
         if "group" in message_type or session.endswith("@chatroom"):
             kind = "group"
+            session = logical_group_id(session)
         elif any(
             token in message_type for token in ("friend", "private", "direct")
         ):
@@ -188,7 +236,10 @@ def _lookup_scope_name(
         reverse_matches = [
             str(names[str(old)]).strip()
             for old, new in scope_map.items()
-            if str(new).strip() == text
+            if (
+                str(new).strip() == text
+                or scope_equivalent(str(new).strip(), text)
+            )
             and isinstance(old, str)
             and isinstance(names.get(str(old).strip()), str)
             and str(names[str(old).strip()]).strip()
@@ -203,7 +254,9 @@ def _lookup_scope_name(
         candidate = _scope_identity(candidate_scope)
         if candidate is None:
             continue
-        if _identities_match(target, candidate):
+        if _identities_match(target, candidate) or scope_equivalent(
+            text, candidate_scope
+        ):
             cleaned = str(candidate_name or "").strip()
             if cleaned and cleaned not in matched_names:
                 matched_names.append(cleaned)
@@ -282,30 +335,153 @@ def enabled_scope_set(enabled: list[str]) -> set[str]:
     return {item.strip() for item in (enabled or []) if item and item.strip()}
 
 
+def _group_scope_ids(
+    scopes: list[str],
+    *,
+    canonical_hint: set[str] | None = None,
+    scope_mode: str = SCOPE_MODE_CANONICAL,
+) -> list[dict[str, Any]]:
+    """把同一逻辑会话的 scope（旧 UMO / unique_session / 稳定键 / bare）归并。
+
+    返回 ``[{display, aliases, members}]``；``display`` 是行/图谱使用的 id，
+    ``aliases`` 含所有等价写法（首项为 display），供管理页与星系页按任一旧
+    scope 请求时仍能匹配到同一行。
+    """
+    unique: list[str] = []
+    seen: set[str] = set()
+    for item in scopes:
+        text = str(item or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            unique.append(text)
+    hint = {str(item).strip() for item in (canonical_hint or set()) if str(item).strip()}
+    if scope_mode == SCOPE_MODE_UMO:
+        return [
+            {"display": scope, "aliases": [scope], "members": [scope]}
+            for scope in sorted(unique)
+        ]
+
+    groups: dict[str, list[str]] = {}
+    for scope in unique:
+        key = canonical_scope_key(scope) or scope
+        groups.setdefault(key, []).append(scope)
+
+    # 无结构（bare id / legacy:）的键若与某个唯一稳定键等价，并入该组。
+    def _is_canonical_key(key: str) -> bool:
+        info = parse_scope(key)
+        return bool(
+            info is not None
+            and info.structured
+            and info.kind in ("group", "private")
+            and canonical_scope_key(key) == key
+        )
+
+    structured_keys = [key for key in groups if _is_canonical_key(key)]
+    for key in list(groups):
+        if _is_canonical_key(key):
+            continue
+        matches = [
+            candidate
+            for candidate in structured_keys
+            if scope_equivalent(key, candidate)
+            or any(scope_equivalent(member, candidate) for member in groups[key])
+        ]
+        if len(matches) == 1 and matches[0] != key:
+            groups[matches[0]].extend(groups.pop(key))
+
+    result: list[dict[str, Any]] = []
+    for key, members in groups.items():
+        members = sorted(dict.fromkeys(members))
+        # 稳定键本身在 store/enabled 里真实存在（或它就是某个原始 scope）时，
+        # 用它做 display；否则保留原始 scope，避免改写既有线上行 id。
+        prefer_key = key in hint or key in members
+        if prefer_key:
+            display = key
+        else:
+            display = members[0]
+        aliases: list[str] = []
+        for item in [display, key, *members]:
+            if item and item not in aliases:
+                aliases.append(item)
+        result.append(
+            {"display": display, "aliases": aliases, "members": members}
+        )
+    result.sort(key=lambda group: group["display"])
+    return result
+
+
+def _scope_enabled_in(group: Mapping[str, Any], enabled: list[str]) -> bool:
+    wanted = [item for item in (enabled or []) if item and item.strip()]
+    if not wanted:
+        return False
+    names = list(group.get("aliases") or []) + list(group.get("members") or [])
+    if any(name in wanted for name in names):
+        return True
+    return any(
+        scope_equivalent(name, target) for name in names for target in wanted
+    )
+
+
+def update_enabled_scopes(
+    enabled: list[str],
+    scope: str,
+    turn_on: bool,
+    *,
+    scope_mode: str = SCOPE_MODE_CANONICAL,
+) -> list[str]:
+    """按逻辑会话增删摘要开关，兼容开关列表里残留的旧 UMO / unique_session 键。"""
+    items = [str(item).strip() for item in (enabled or []) if str(item).strip()]
+    text = (scope or "").strip()
+    if scope_mode == SCOPE_MODE_UMO:
+        names = set(items)
+        if turn_on:
+            names.add(text)
+        else:
+            names.discard(text)
+        return sorted(names)
+    target = normalize_scope_key(text, scope_mode) or text
+    kept = [
+        item
+        for item in items
+        if item != target and item != text and not scope_equivalent(item, target)
+    ]
+    if turn_on:
+        kept.append(target)
+    return sorted(set(kept))
+
+
 def scope_rows(
     store: MemoryStore,
     enabled: list[str],
     *,
     archive_data_dir: str | Path | None = None,
     scope_map: Mapping[str, str] | None = None,
+    scope_mode: str = SCOPE_MODE_CANONICAL,
 ) -> list[dict]:
-    """store 里已有的 scope 与已开启的 scope 取并集。"""
-    names = set(store.scopes())
-    names |= enabled_scope_set(enabled)
+    """store 里已有的 scope 与已开启的 scope 取并集（按逻辑会话归并）。"""
+    store_scopes = list(store.scopes())
+    enabled_list = [str(item).strip() for item in (enabled or []) if str(item).strip()]
+    names = set(store_scopes) | enabled_scope_set(enabled_list)
     archive_names = read_archive_scope_names(
         store, archive_data_dir=archive_data_dir
     )
+    groups = _group_scope_ids(
+        sorted(names),
+        canonical_hint=set(store_scopes) | set(enabled_list),
+        scope_mode=scope_mode,
+    )
     rows: list[dict] = []
-    for scope in sorted(names):
-        prefix = store.scope_path(scope)
+    for group in groups:
+        display = group["display"]
         rows.append(
             {
-                "id": scope,
+                "id": display,
                 "label": scope_label(
-                    scope, names=archive_names, scope_map=scope_map
+                    display, names=archive_names, scope_map=scope_map
                 ),
-                "enabled": scope in enabled_scope_set(enabled),
-                "count": _count_entry_files(prefix),
+                "enabled": _scope_enabled_in(group, enabled_list),
+                "count": len(store.list_entries(display, include_archived=True)),
+                "aliases": list(group["aliases"]),
             }
         )
     return rows
@@ -334,6 +510,20 @@ def list_entries(
     scope = validate_scope(scope)
     text = validate_query(query).lower()
     wanted_kind = (kind or "").strip().lower()
+    cache_key = (
+        "list",
+        _root_key(store),
+        scope,
+        store.version(scope),
+        text,
+        bool(archived),
+        int(limit),
+        int(offset),
+        wanted_kind,
+    )
+    cached = _cache_lookup(_LIST_CACHE, cache_key)
+    if cached is not None:
+        return cached
     entries = store.list_entries(scope, include_archived=archived)
     if wanted_kind:
         entries = [entry for entry in entries if entry.kind == wanted_kind]
@@ -341,13 +531,15 @@ def list_entries(
         entries = [entry for entry in entries if text in _haystack(entry)]
     total = len(entries)
     page = entries[offset : offset + limit]
-    return {
+    result = {
         "scope": scope,
         "total": total,
         "limit": limit,
         "offset": offset,
         "entries": [_row(entry) for entry in page],
     }
+    _cache_store(_LIST_CACHE, cache_key, result)
+    return result
 
 
 def _haystack(entry: Entry) -> str:
@@ -436,22 +628,44 @@ def graph_payload(
     limit: int | None = None,
     archive_data_dir: str | Path | None = None,
     scope_map: Mapping[str, str] | None = None,
+    scope_mode: str = SCOPE_MODE_CANONICAL,
 ) -> dict:
     scope = validate_scope(scope)
     if not store.scope_exists(scope):
         raise AdminError("这个会话没有记忆数据")
+    archive_names = read_archive_scope_names(
+        store, archive_data_dir=archive_data_dir
+    )
+    label = scope_label(scope, names=archive_names, scope_map=scope_map)
+    if now is None:
+        now_key = "auto:" + datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
+    else:
+        moment = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+        now_key = moment.astimezone(timezone.utc).isoformat()
+    cache_key = (
+        "graph",
+        _root_key(store),
+        scope,
+        store.version(scope),
+        bool(overview),
+        int(limit) if limit is not None else None,
+        label,
+        str(scope_mode or ""),
+        tuple(sorted((str(k), str(v)) for k, v in (scope_map or {}).items())),
+        now_key,
+    )
+    cached = _cache_lookup(_GRAPH_CACHE, cache_key)
+    if cached is not None:
+        return cached
     entries = store.list_entries(scope, include_archived=True)
     payload = {
         "generatedAt": graph_builder.generated_at(now),
         "scopes": [],
     }
     if entries:
-        archive_names = read_archive_scope_names(
-            store, archive_data_dir=archive_data_dir
-        )
         graph = graph_builder.build_graph(
             scope,
-            scope_label(scope, names=archive_names, scope_map=scope_map),
+            label,
             entries,
             now=now,
         )
@@ -461,6 +675,7 @@ def graph_payload(
                 graph_builder.DEFAULT_OVERVIEW_LIMIT if limit is None else limit,
             )
         payload["scopes"].append(graph)
+    _cache_store(_GRAPH_CACHE, cache_key, payload)
     return payload
 
 
@@ -470,20 +685,27 @@ def graph_catalog(
     *,
     archive_data_dir: str | Path | None = None,
     scope_map: Mapping[str, str] | None = None,
+    scope_mode: str = SCOPE_MODE_CANONICAL,
 ) -> dict:
-    scopes = store.scopes()
+    scopes = list(store.scopes())
     archive_names = read_archive_scope_names(
         store, archive_data_dir=archive_data_dir
     )
+    groups = _group_scope_ids(
+        scopes, canonical_hint=set(scopes), scope_mode=scope_mode
+    )
+    items: list[dict] = []
+    for group in groups:
+        display = group["display"]
+        item = graph_builder.catalog_scope(
+            display,
+            scope_label(display, names=archive_names, scope_map=scope_map),
+        )
+        item["aliases"] = list(group["aliases"])
+        items.append(item)
     return {
         "generatedAt": graph_builder.generated_at(now),
-        "scopes": [
-            graph_builder.catalog_scope(
-                scope,
-                scope_label(scope, names=archive_names, scope_map=scope_map),
-            )
-            for scope in scopes
-        ],
+        "scopes": items,
     }
 
 

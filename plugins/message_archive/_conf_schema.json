@@ -6,7 +6,7 @@
   },
   "data_dir": {
     "type": "string",
-    "description": "归档根目录（messages/、media/、forward_records/ 都在其下）；留空使用插件数据目录，相对路径相对于插件数据目录",
+    "description": "归档根目录（messages/、media/ 都在其下）；留空使用插件数据目录，相对路径相对于插件数据目录",
     "default": ""
   },
   "media_archive_enabled": {
@@ -24,6 +24,21 @@
       "step": 1
     }
   },
+  "media_fetch_remote_enabled": {
+    "type": "bool",
+    "description": "采集时下载只有远端 URL、没有本地文件的媒体（图片/语音/视频/文件）并入库存档；受 media_max_mb 与 media_fetch_timeout_sec 约束，失败只记 WARNING",
+    "default": true
+  },
+  "media_fetch_timeout_sec": {
+    "type": "int",
+    "description": "单个远端媒体下载的总超时秒数（1-600）",
+    "default": 30,
+    "slider": {
+      "min": 1,
+      "max": 600,
+      "step": 1
+    }
+  },
   "retention_days": {
     "type": "int",
     "description": "保留天数；0 = 永久保留（默认）。大于 0 时管理员可通过 /archive_prune 或 CLI 清理超过天数的消息与未引用媒体",
@@ -37,6 +52,51 @@
   "retention_auto": {
     "type": "bool",
     "description": "retention_days 大于 0 时是否每天自动执行一次清理（默认关闭，仅手动命令/CLI）",
+    "default": false
+  },
+  "retention_auto_dry_run": {
+    "type": "bool",
+    "description": "自动清理是否为干跑模式：开启后每天只打印将删除的统计并写日志，不真正删除（默认关闭；手动 /archive_prune 始终默认 dry-run）",
+    "default": false
+  },
+  "size_warn_mb": {
+    "type": "int",
+    "description": "归档总大小（messages/ + media/）告警阈值（MiB），超过即写 warning 日志并在管理接口提示；0 关闭体积阈值。默认 2048（2 GiB），只告警不删除",
+    "default": 2048,
+    "slider": {
+      "min": 0,
+      "max": 102400,
+      "step": 256
+    }
+  },
+  "size_warn_disk_percent": {
+    "type": "int",
+    "description": "归档所在磁盘已用比例告警阈值（百分比），超过即写 warning 日志；0 关闭磁盘阈值。默认 80",
+    "default": 80,
+    "slider": {
+      "min": 0,
+      "max": 100,
+      "step": 5
+    }
+  },
+  "size_check_interval_hours": {
+    "type": "int",
+    "description": "启动后定时体积/磁盘巡检间隔（小时，1-168），默认 6",
+    "default": 6,
+    "slider": {
+      "min": 1,
+      "max": 168,
+      "step": 1
+    }
+  },
+  "ai_tools_enabled": {
+    "type": "bool",
+    "description": "是否向 AI 注册消息归档查询工具（搜索归档消息 / 按消息 ID 获取完整记录 / 近期消息与事件）",
+    "default": true
+  },
+  "ai_tool_cross_scope": {
+    "type": "bool",
+    "description": "是否允许 AI 归档工具跨会话查询；默认关闭，只允许查询当前事件所属会话（scope）",
     "default": false
   }
 }

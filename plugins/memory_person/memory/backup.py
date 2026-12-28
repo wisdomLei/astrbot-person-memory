@@ -44,6 +44,10 @@ def backup_scope(
     if not scope:
         raise ValueError("memory scope is empty")
     source = store.scope_path(scope)
+    if not source.is_dir() and store.equivalent_scopes(scope):
+        # 只有旧 scope 目录时先幂等迁移一份到当前 scope，再备份。
+        store.migrate_scope(scope)
+        source = store.scope_path(scope)
     if not source.is_dir():
         raise FileNotFoundError(f"scope {scope} 没有记忆目录")
     moment = _now_text(now)

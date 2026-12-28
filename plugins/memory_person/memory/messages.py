@@ -29,6 +29,7 @@ from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from .scope import scope_equivalent
 from .store import encode_scope
 
 _IN_TEXT = {
@@ -318,6 +319,22 @@ class MessageStore:
     def day_path(self, scope: str, day: date | datetime | str) -> Path:
         return self.scope_dir(scope) / f"{parse_day(day)}.jsonl"
 
+    def alias_scopes(self, scope: str) -> list[str]:
+        """与逻辑 scope 等价的已存在消息目录（精确 scope 优先）。"""
+        scope = (scope or "").strip()
+        if not scope:
+            return []
+        candidates = self.scopes()
+        result: list[str] = []
+        if scope in candidates:
+            result.append(scope)
+        for candidate in candidates:
+            if candidate == scope:
+                continue
+            if scope_equivalent(candidate, scope):
+                result.append(candidate)
+        return result
+
     def scopes(self) -> list[str]:
         from .store import decode_scope
 
@@ -341,17 +358,18 @@ class MessageStore:
 
     def days(self, scope: str) -> list[str]:
         days: set[str] = set()
-        name = encode_scope(scope)
+        aliases = self.alias_scopes(scope) or [scope]
         for base in self._roots():
-            directory = base / name
-            if not directory.is_dir():
-                continue
-            try:
-                for path in directory.glob("*.jsonl"):
-                    if path.is_file() and len(path.stem) == 10:
-                        days.add(path.stem)
-            except OSError:
-                continue
+            for alias in aliases:
+                directory = base / encode_scope(alias)
+                if not directory.is_dir():
+                    continue
+                try:
+                    for path in directory.glob("*.jsonl"):
+                        if path.is_file() and len(path.stem) == 10:
+                            days.add(path.stem)
+                except OSError:
+                    continue
         return sorted(days)
 
     # ---------- 写 ----------
@@ -378,13 +396,32 @@ class MessageStore:
     # ---------- 读 ----------
 
     def read_day(self, scope: str, day: date | datetime | str) -> list[dict[str, Any]]:
-        """优先读 archive 目录；当天读不到时按顺序回退旧目录。"""
+        """优先读 archive 目录；当天读不到时按顺序回退旧目录。
+
+        同一逻辑会话的等价旧 scope（旧 UMO / unique_session 变体）会合并读取，
+        并按时间排序、按平台消息 ID 去重。
+        """
         day_text = parse_day(day)
-        name = encode_scope(scope)
+        aliases = self.alias_scopes(scope) or [scope]
         for base in self._roots():
-            path = base / name / f"{day_text}.jsonl"
-            records = list(self._read_file(path))
+            records: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            for alias in aliases:
+                path = base / encode_scope(alias) / f"{day_text}.jsonl"
+                for record in self._read_file(path):
+                    message_id = str(record.get("message_id") or "").strip()
+                    if message_id:
+                        if message_id in seen_ids:
+                            continue
+                        seen_ids.add(message_id)
+                    records.append(record)
             if records:
+                records.sort(
+                    key=lambda item: (
+                        float(item.get("ts") or 0),
+                        str(item.get("message_id") or ""),
+                    )
+                )
                 return records
         return []
 
@@ -446,38 +483,53 @@ class MessageStore:
             targets = {str(item).strip() for item in message_ids if str(item).strip()}
         if not targets:
             return None
-        name = encode_scope(scope)
+        aliases = self.alias_scopes(scope) or [scope]
         for base in self._roots():
-            directory = base / name
-            if not directory.is_dir():
-                continue
-            try:
-                paths = sorted(
-                    (path for path in directory.glob("*.jsonl") if path.is_file()),
-                    key=lambda path: path.stem,
-                    reverse=True,
-                )
-            except OSError:
-                continue
-            for path in paths:
-                for record in self._read_file(path):
-                    if str(record.get("message_id") or "").strip() in targets:
-                        return record
+            for alias in aliases:
+                directory = base / encode_scope(alias)
+                if not directory.is_dir():
+                    continue
+                try:
+                    paths = sorted(
+                        (path for path in directory.glob("*.jsonl") if path.is_file()),
+                        key=lambda path: path.stem,
+                        reverse=True,
+                    )
+                except OSError:
+                    continue
+                for path in paths:
+                    for record in self._read_file(path):
+                        if str(record.get("message_id") or "").strip() in targets:
+                            return record
         return None
 
     def bytes_size(self, scope: str) -> int:
         total = 0
-        name = encode_scope(scope)
+        aliases = self.alias_scopes(scope) or [scope]
+        seen: set[str] = set()
         for base in self._roots():
-            directory = base / name
-            if not directory.is_dir():
-                continue
-            try:
-                for path in directory.glob("*.jsonl"):
-                    if path.is_file():
+            for alias in aliases:
+                directory = base / encode_scope(alias)
+                if not directory.is_dir():
+                    continue
+                try:
+                    paths = list(directory.glob("*.jsonl"))
+                except OSError:
+                    continue
+                for path in paths:
+                    if not path.is_file():
+                        continue
+                    try:
+                        key = str(path.resolve())
+                    except OSError:
+                        key = str(path.absolute())
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    try:
                         total += path.stat().st_size
-            except OSError:
-                continue
+                    except OSError:
+                        continue
         return total
 
 

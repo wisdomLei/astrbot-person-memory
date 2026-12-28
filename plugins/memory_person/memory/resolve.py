@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -127,7 +128,7 @@ async def resolve_groups(
     for group in groups:
         group.keys = group_keys(group)
         if group.__dict__.get("keys"):
-            found = store.lookup_entity(scope, group.keys)
+            found = await asyncio.to_thread(store.lookup_entity, scope, group.keys)
             if found:
                 group.resolved_id = found
                 resolved += 1
@@ -153,7 +154,8 @@ async def resolve_groups(
                     "keys": list(group.keys),
                 }
             )
-            candidates = store.candidates(
+            candidates = await asyncio.to_thread(
+                store.candidates,
                 scope,
                 group.type,
                 group.name,

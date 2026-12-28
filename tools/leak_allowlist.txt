@@ -8,3 +8,5 @@ wxid_owner
 wxid_zhangsan
 wxid_abc123
 wxid_xxx
+wxid_a
+wxid_b

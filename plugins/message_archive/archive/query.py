@@ -10,6 +10,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from .records import visible_attachments
 from .scope_names import (
     read_scope_name_for_messages,
     read_scope_names_for_messages,
@@ -181,8 +182,8 @@ def day_counts(
             counts["in"] += 1
         elif direction == "out":
             counts["out"] += 1
-        attachments = record.get("attachments")
-        if isinstance(attachments, list) and attachments:
+        attachments = visible_attachments(record)
+        if attachments:
             counts["with_attachments"] += 1
             counts["attachments"] += len(attachments)
     return counts
@@ -231,9 +232,7 @@ def record_attachment_paths(
     if not isinstance(record, dict):
         return []
     wanted = {str(item).strip().lower() for item in kinds} if kinds else None
-    attachments = record.get("attachments")
-    if not isinstance(attachments, list):
-        return []
+    attachments = visible_attachments(record)
     result: list[str] = []
     for attachment in attachments:
         if not isinstance(attachment, dict):

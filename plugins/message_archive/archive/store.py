@@ -18,6 +18,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterator
 
+from .stats_cache import StatsCache, get_stats_cache
+
 
 def encode_scope(scope: str) -> str:
     return (scope or "").strip().encode("utf-8").hex()
@@ -61,6 +63,7 @@ class MessageArchiveStore:
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root)
         self._lock = threading.Lock()
+        self.stats_cache: StatsCache = get_stats_cache(self.root)
 
     # ---------- 路径 ----------
 
@@ -109,9 +112,26 @@ class MessageArchiveStore:
         line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
         with self._lock:
             path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                prev_stat = path.stat()
+                prev_size, prev_mtime_ns = prev_stat.st_size, prev_stat.st_mtime_ns
+            except OSError:
+                prev_size, prev_mtime_ns = 0, 0
             with path.open("a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
                 handle.flush()
+            # 增量维护统计缓存；失败绝不影响归档写入。
+            try:
+                self.stats_cache.update_after_append(
+                    scope,
+                    day,
+                    path,
+                    record,
+                    prev_size=prev_size,
+                    prev_mtime_ns=prev_mtime_ns,
+                )
+            except Exception:  # noqa: BLE001 - 缓存问题不能丢消息
+                pass
         return path
 
     # ---------- 读 ----------

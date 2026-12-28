@@ -266,6 +266,17 @@ def test_digest_skips_scope_without_opt_in(tmp_path):
     assert llm.calls == []
 
 
+def test_digest_enabled_scopes_follow_state_toggle(tmp_path):
+    store = MemoryStore(tmp_path / "memory")
+    messages = MessageStore(tmp_path / "messages")
+    state = StateStore(tmp_path / "state.json")
+    state.bootstrap([SCOPE])
+    runner = DigestRunner(store, messages, state, FakeLLM(), load_settings({}, tmp_path))
+    assert SCOPE in runner.enabled_scopes()
+    state.set_enabled(SCOPE, False)
+    assert SCOPE not in runner.enabled_scopes()
+
+
 def test_digest_relation_edge_written(tmp_path):
     facts = [
         {
@@ -317,3 +328,108 @@ def test_digest_relation_edge_written(tmp_path):
     zhang = next(entry for entry in store.archives(SCOPE) if entry.name == "张三")
     li = next(entry for entry in store.archives(SCOPE) if entry.name == "李四")
     assert any(relation.to == li.id and relation.kind == "朋友" for relation in zhang.relations)
+
+
+def test_combine_entities_absorbs_existing_and_merged_ids():
+    existing_x = Entry(id="ent-x", kind="entity", type="person", name="X")
+    existing_y = Entry(id="ent-y", kind="entity", type="person", name="Y")
+    first = DigestEntity(
+        create=True,
+        type="person",
+        name="张三",
+        content="短",
+        facts=1,
+        resolved_id="ent-a",
+        existing=[existing_x],
+        merged_ids=["ent-old"],
+    )
+    second = DigestEntity(
+        create=True,
+        type="person",
+        name="小张",
+        content="更长的正文",
+        facts=2,
+        resolved_id="ent-b",
+        existing=[existing_x, existing_y],
+        merged_ids=["ent-z"],
+    )
+    combined = combine_entities([first, second])
+    assert combined.resolved_id == "ent-a"
+    assert [item.id for item in combined.existing] == ["ent-x", "ent-y"]
+    assert "ent-b" in combined.merged_ids
+    assert "ent-old" in combined.merged_ids
+    assert "ent-z" in combined.merged_ids
+    assert "ent-a" not in combined.merged_ids
+
+
+def test_event_dedupe_absorbs_existing_and_merged_ids(tmp_path):
+    existing_x = Entry(id="ent-x", kind="entity", type="event", name="X")
+    existing_y = Entry(id="ent-y", kind="entity", type="event", name="Y")
+    first = DigestEntity(
+        create=True,
+        type="event",
+        name="事件 A",
+        content="经过 A",
+        facts=1,
+        resolved_id="ent-a",
+        existing=[existing_x],
+    )
+    second = DigestEntity(
+        create=True,
+        type="event",
+        name="事件 B",
+        content="更详细的经过 B",
+        facts=2,
+        resolved_id="ent-b",
+        existing=[existing_x, existing_y],
+        merged_ids=["ent-z"],
+    )
+    llm = FakeLLM(dedupe={"groups": [[0, 1]]})
+    store = MemoryStore(tmp_path / "memory")
+    runner = DigestRunner(
+        store,
+        MessageStore(tmp_path / "messages"),
+        StateStore(tmp_path / "state.json"),
+        llm,
+        load_settings({}, tmp_path),
+    )
+    result = asyncio.run(runner._dedupe_entities(SCOPE, "events", [first, second]))
+    assert len(result) == 1
+    kept = result[0]
+    assert kept.resolved_id == "ent-a"
+    assert [item.id for item in kept.existing] == ["ent-x", "ent-y"]
+    assert "ent-b" in kept.merged_ids
+    assert "ent-z" in kept.merged_ids
+    assert kept.content == "更详细的经过 B"
+    assert "事件 B" in kept.aliases
+
+
+def test_dedupe_pass_respects_backup_keep_zero_and_runs_off_loop(tmp_path, monkeypatch):
+    import threading
+
+    import memory.digest as digest_module
+
+    captured: dict = {}
+    main_thread = threading.current_thread()
+
+    def fake_auto_merge(store, scope, *, auto_merge_score=0.9, backup_keep=10, now=None):
+        captured["backup_keep"] = backup_keep
+        captured["thread"] = threading.current_thread()
+        return []
+
+    monkeypatch.setattr(digest_module, "auto_merge_scope", fake_auto_merge)
+    store = MemoryStore(tmp_path / "memory")
+    state = StateStore(tmp_path / "state.json")
+    state.bootstrap([SCOPE])
+    runner = DigestRunner(
+        store,
+        MessageStore(tmp_path / "messages"),
+        state,
+        FakeLLM(),
+        load_settings({"backup_keep": 0}, tmp_path),
+    )
+    assert asyncio.run(runner.dedupe_pass()) == []
+    # backup_keep=0 表示不清理，不能被 `or 10` 改回 10。
+    assert captured["backup_keep"] == 0
+    # 同步文件 IO 在线程池执行，不阻塞事件循环。
+    assert captured["thread"] is not main_thread

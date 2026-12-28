@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import timezone
+import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -82,10 +83,12 @@ def test_metadata_and_schema_are_valid():
     assert schema["media_max_mb"]["default"] == 50
     assert schema["retention_days"]["default"] == 0
     assert schema["retention_auto"]["default"] is False
+    assert schema["ai_tools_enabled"]["default"] is True
+    assert schema["ai_tool_cross_scope"]["default"] is False
     yaml = pytest.importorskip("yaml")
     metadata = yaml.safe_load((plugin_root / "metadata.yaml").read_text(encoding="utf-8"))
     assert metadata["name"] == "message_archive"
-    assert metadata["version"] == "0.2.1"
+    assert metadata["version"] == "0.4.5"
     assert metadata["astrbot_version"] == ">=4.30,<5"
     assert metadata["desc"]
     assert "不调用 LLM" in metadata["desc"] or "不调 LLM" in metadata["desc"]
@@ -97,16 +100,17 @@ def test_capture_inbound_and_outbound(tmp_path, monkeypatch):
     plugin.tz = timezone.utc
     # 入站普通消息
     asyncio.run(plugin.capture_inbound(FakeEvent([Plain("今天聊了香薰")])))
-    # 入站撤回通知（空消息链 + golem_event）
+    # 入站撤回通知（空消息链 + 平台中立 archive_event + 通用原始事件）
     recall_event = FakeEvent(
         [],
         raw_message={
-            "golem_event": {
+            "archive_event": {
                 "kind": "recall",
                 "target_message_id": "target-1",
                 "text": "撤回了一条消息",
-                "recalled_text": "原话",
-            }
+                "operator_name": "操作者",
+            },
+            "raw_notice": {"notice_type": "recall", "session_token": "should-redact"},
         },
     )
     recall_event.message_obj.message_id = "evt-1"
@@ -119,13 +123,20 @@ def test_capture_inbound_and_outbound(tmp_path, monkeypatch):
 
     root = tmp_path / "message_archive" / "messages"
     assert plugin.store.root == root
-    records = plugin.store.read_day(SCOPE, DAY)
-    assert [item["direction"] for item in records] == ["in", "in", "out"]
-    assert records[0]["text"] == "今天聊了香薰"
-    assert records[1]["text"] == "[撤回] 撤回了一条消息"
-    assert records[1]["types"] == ["recall"]
-    assert records[1]["extra"]["golem_event"]["target_message_id"] == "target-1"
-    assert records[2]["text"] == "我记得你"
+    inbound_records = plugin.store.read_day(SCOPE, DAY)
+    assert [item["direction"] for item in inbound_records] == ["in", "in"]
+    assert inbound_records[0]["text"] == "今天聊了香薰"
+    assert inbound_records[1]["text"] == "[撤回] 撤回了一条消息"
+    assert inbound_records[1]["types"] == ["recall"]
+    assert inbound_records[1]["archive_event"]["target_message_id"] == "target-1"
+    assert inbound_records[1]["archive_event"]["operator_name"] == "操作者"
+    assert "extra" not in inbound_records[1]
+    assert inbound_records[1]["raw_event"]["raw_notice"]["session_token"] == "[REDACTED]"
+    # 出站记录使用出站当时的本地时间（这里 tz=UTC），不再沿用入站事件日期。
+    out_day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    outbound_records = plugin.store.read_day(SCOPE, out_day)
+    assert [item["text"] for item in outbound_records] == ["我记得你"]
+    assert outbound_records[0]["direction"] == "out"
 
 
 @requires_astrbot
@@ -233,3 +244,62 @@ def test_archive_status_command_reports_stats(tmp_path, monkeypatch):
     text = results[0]
     assert "消息归档目录" in text
     assert "会话 1 个" in text
+
+
+@requires_astrbot
+def test_archive_status_runs_scans_off_event_loop(tmp_path, monkeypatch):
+    main = load_plugin_main()
+
+    plugin = make_plugin(tmp_path, monkeypatch)
+    plugin.tz = timezone.utc
+    asyncio.run(plugin.capture_inbound(FakeEvent([Plain("你好")])))
+    seen = []
+    real = main.archive_stats
+
+    def spy(*args, **kwargs):
+        seen.append(threading.get_ident())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(main, "archive_stats", spy)
+
+    class CommandEvent:
+        def plain_result(self, text):
+            return text
+
+    async def collect():
+        return [item async for item in plugin.archive_status(CommandEvent())]
+
+    results = asyncio.run(collect())
+    assert results and "消息归档目录" in results[0]
+    assert seen and seen[0] != threading.get_ident()
+
+
+@requires_astrbot
+def test_retention_once_failure_returns_false_and_retries(tmp_path, monkeypatch):
+    plugin = make_plugin(tmp_path, monkeypatch)
+    settings = SimpleNamespace(retention_days=30, retention_auto_dry_run=False)
+    calls = []
+
+    def fake_prune(days=None, *, dry_run=True, now=None):
+        calls.append(dry_run)
+        if len(calls) == 1:
+            raise RuntimeError("disk busy")
+        return {
+            "messages": {"deleted_files": 0},
+            "media": {"deleted_files": 0},
+            "retention_days": days,
+            "cutoff": "2026-01-01",
+            "dry_run": dry_run,
+        }
+
+    monkeypatch.setattr(plugin, "prune", fake_prune)
+    assert asyncio.run(plugin._retention_once(settings)) is False
+    assert calls == [True]
+    # 失败后再次调用仍会重试，成功后返回 True。
+    assert asyncio.run(plugin._retention_once(settings)) is True
+    assert calls == [True, True, False]
+
+    # 干跑模式：只预演一次即视为完成。
+    dry_settings = SimpleNamespace(retention_days=30, retention_auto_dry_run=True)
+    assert asyncio.run(plugin._retention_once(dry_settings)) is True
+    assert calls == [True, True, False, True]

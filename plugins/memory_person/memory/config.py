@@ -11,7 +11,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 
-from .scope import UNMAPPED_POLICIES, parse_scope_map, validate_scope_value
+from .scope import (
+    SCOPE_MODE_CANONICAL,
+    UNMAPPED_POLICIES,
+    VALID_SCOPE_MODES,
+    parse_scope_map,
+    validate_scope_value,
+)
 
 
 class SettingsError(ValueError):
@@ -104,6 +110,7 @@ def _parse_scope_enabled(value: object) -> dict[str, bool]:
 class Settings:
     enabled: bool = True
     data_dir: Path = field(default_factory=Path)
+    scope_mode: str = SCOPE_MODE_CANONICAL
     scope_map: dict[str, str] = field(default_factory=dict)
     scope_map_file: str = ""
     unmapped_policy: str = "legacy"
@@ -254,6 +261,14 @@ def load_settings(
             f"unmapped_policy 必须是 {'/'.join(UNMAPPED_POLICIES)}，实际为 {policy!r}"
         )
 
+    scope_mode = str(
+        _get(config, "scope_mode", SCOPE_MODE_CANONICAL) or SCOPE_MODE_CANONICAL
+    ).strip().lower()
+    if scope_mode not in VALID_SCOPE_MODES:
+        raise SettingsError(
+            f"scope_mode 必须是 {'/'.join(VALID_SCOPE_MODES)}，实际为 {scope_mode!r}"
+        )
+
     raw_allowed = _get(config, "allowed_scopes", [])
     if isinstance(raw_allowed, str):
         raw_allowed = [item for item in raw_allowed.replace(",", "\n").splitlines()]
@@ -303,6 +318,7 @@ def load_settings(
     return Settings(
         enabled=_as_bool(_get(config, "enabled", True), True),
         data_dir=data_dir,
+        scope_mode=scope_mode,
         scope_map=scope_map,
         scope_map_file=str(_get(config, "scope_map_file", "") or "").strip(),
         unmapped_policy=policy,

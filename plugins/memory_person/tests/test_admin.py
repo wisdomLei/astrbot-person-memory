@@ -15,6 +15,7 @@ from memory.dedupe import dedupe_pairs, score_pair
 from memory.graph import build_graph, catalog_scope
 from memory.model import Entry, Relation
 from memory.search import MemoryService
+from memory.state import StateStore
 from memory.store import MemoryStore, StoreError
 
 UTC = timezone.utc
@@ -421,6 +422,7 @@ def _make_plugin(tmp_path: Path, store: MemoryStore, *, username: str = "admin")
     plugin = object.__new__(main.MemoryPersonPlugin)
     plugin.settings = main.Settings(enabled=True, data_dir=tmp_path)
     plugin.service = MemoryService(store)
+    plugin.state = StateStore(tmp_path / "state.json")
     plugin.setup_error = ""
     plugin.context = SimpleNamespace(
         get_config=lambda: {"dashboard": {"username": "admin"}}
@@ -500,14 +502,53 @@ def test_api_scope_toggle(tmp_path: Path, store: MemoryStore, monkeypatch) -> No
         main, "request", FakeRequest(body={"scope": "umo-a", "enabled": False})
     )
     payload = _body(asyncio.run(plugin.api_scope()))
-    assert plugin._kv == []
     assert payload["ok"] is True
+    # StateStore 是事实源：关掉后 is_enabled 为 False，KV 仅保留兼容镜像。
+    assert plugin.state.is_enabled("umo-a") is False
+    assert plugin.state.legacy_kv_migrated is True
+    assert plugin._kv == []
 
     monkeypatch.setattr(
         main, "request", FakeRequest(body={"scope": "umo-new", "enabled": True})
     )
     asyncio.run(plugin.api_scope())
+    assert plugin.state.is_enabled("umo-new") is True
     assert plugin._kv == ["umo-new"]
+
+    # 重新加载状态文件后仍然保持管理页的开关（不会被旧 KV 或配置覆盖）。
+    reloaded = StateStore(tmp_path / "state.json")
+    assert reloaded.is_enabled("umo-a") is False
+    assert reloaded.is_enabled("umo-new") is True
+    assert reloaded.legacy_kv_migrated is True
+
+
+@requires_astrbot
+def test_api_scope_toggle_disables_tools_and_guidance(
+    tmp_path: Path, store: MemoryStore, monkeypatch
+) -> None:
+    """管理页关掉 scope 后：工具、每轮注入/引导都停止生效。"""
+    main = load_plugin_main()
+    from astrbot.api.provider import ProviderRequest
+
+    plugin = _make_plugin(tmp_path, store)
+    plugin.settings = main.Settings(
+        enabled=True, data_dir=tmp_path, inject_count=1, inject_budget_chars=800
+    )
+    plugin.state.bootstrap(["umo-a"])
+    event = SimpleNamespace(unified_msg_origin="umo-a", message_str="香薰")
+
+    monkeypatch.setattr(
+        main, "request", FakeRequest(body={"scope": "umo-a", "enabled": False})
+    )
+    asyncio.run(plugin.api_scope())
+    assert plugin.state.is_enabled("umo-a") is False
+
+    assert "error" in json.loads(asyncio.run(plugin.memory_search(event, "香薰")))
+    assert "error" in json.loads(asyncio.run(plugin.memory_open(event, "ent-zhangsan")))
+    req = ProviderRequest()
+    asyncio.run(plugin.inject_memory(event, req))
+    assert req.extra_user_content_parts == []
+    assert "当前会话启用了长期记忆" not in req.system_prompt
 
 
 @requires_astrbot

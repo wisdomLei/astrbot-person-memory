@@ -1,15 +1,17 @@
-"""归档记录构造：文本摘要、附件提取（含 Reply.chain）与 golem_event。"""
+"""归档记录构造：文本摘要、附件提取、通用 raw_event 与 archive_event。"""
 
 from __future__ import annotations
 
 import json
-from datetime import timezone
+import time
+from datetime import datetime, timezone
 
 from archive.records import (
     collect_attachments,
     inbound_record,
     outbound_record,
     render_chain,
+    visible_attachments,
 )
 
 UTC = timezone.utc
@@ -189,7 +191,9 @@ def test_collect_attachments_include_media_fields_and_reply_chain(tmp_path):
     ]
     attachments = collect_attachments(chain)
     kinds = [item["kind"] for item in attachments]
-    assert kinds == ["image", "voice", "video", "file", "emoji", "image"]
+    # Face 表情不产生附件：只保留 image/voice/video/file 与引用里的 image。
+    assert kinds == ["image", "voice", "video", "file", "image"]
+    assert "emoji" not in kinds
     first = attachments[0]
     assert first["kind"] == "image"
     assert first["path"] == str(image_file.resolve())
@@ -205,18 +209,41 @@ def test_collect_attachments_include_media_fields_and_reply_chain(tmp_path):
     assert attachments[3]["kind"] == "file"
     assert attachments[3]["name"] == "报告.pdf"
     assert attachments[3]["path"] == str(image_file.resolve())
-    assert attachments[4] == {
-        "kind": "emoji",
-        "path": "",
-        "file": "",
-        "name": "",
-        "size": 0,
-        "id": 7,
-    }
-    quoted = attachments[5]
+    quoted = attachments[4]
     assert quoted["source"] == "reply"
     assert quoted["path"] == str(reply_image.resolve())
     assert quoted["size"] == 3
+
+
+def test_face_component_does_not_create_attachment():
+    # Face 仍保留在 types（emoji）与文本占位（[表情]），但绝不生成附件。
+    chain = [Plain("性压抑人群"), Face(14)]
+    text, _, types = render_chain(chain, "wxid_bot")
+    assert text == "性压抑人群[表情]"
+    assert types == ["text", "emoji"]
+    assert collect_attachments(chain) == []
+    event = FakeEvent(chain)
+    record = inbound_record(event, tz=UTC)
+    assert record is not None
+    assert record["attachments"] == []
+    assert record["types"] == ["text", "emoji"]
+    assert record["text"] == "性压抑人群[表情]"
+
+
+def test_visible_attachments_filters_legacy_emoji():
+    # 旧记录可能把 Face 写成 kind=emoji（path 为空）的伪附件，读取侧应忽略。
+    record = {
+        "attachments": [
+            {"kind": "image", "path": "/tmp/a.png", "size": 3},
+            {"kind": "emoji", "path": "", "file": "", "name": "", "size": 0, "id": 14},
+        ]
+    }
+    visible = visible_attachments(record)
+    assert [item["kind"] for item in visible] == ["image"]
+    # 非 dict 历史坏数据原样保留，交由上层处理。
+    mixed = {"attachments": [{"kind": "emoji"}, "not-a-dict"]}
+    assert visible_attachments(mixed) == ["not-a-dict"]
+    assert visible_attachments({}) == []
 
 
 def test_collect_attachments_does_not_touch_file_download_property():
@@ -250,24 +277,29 @@ def test_inbound_record_fields_and_attachments(tmp_path):
     assert "extra" not in record
 
 
-def test_inbound_recall_event_without_chain_is_recorded():
+def test_inbound_recall_event_uses_neutral_archive_event_and_raw_event():
     long_text = "撤" * 900
     raw = {
-        "golem_event": {
+        "archive_event": {
             "kind": "recall",
             "target_message_id": "9001",
             "operator_id": "wxid_sender",
-            "operator_name": "操作者",
+            "operator_name": "操作者" * 100,
             "text": "撤回了一条消息",
             "member_revoke": False,
             "recalled_text": long_text,
             "recalled_sender_name": "原作者",
-            "recalled_message_type": "text",
-            "recalled_at": "2025-12-01T10:00:00+08:00",
-            "recalled_source": "message_archive",
             "raw_xml": "<sysmsg>" + "不该写入" * 200 + "</sysmsg>",
             "huge": {"nested": "不应保存"},
-        }
+            "session_token": "archive-secret",
+        },
+        "raw_notice": {
+            "notice_type": "recall",
+            "token": "raw-secret",
+            "items": list(range(50)),
+            "text": "x" * 1000,
+        },
+        "untouched": {"nested": ["a"]},
     }
     event = FakeEvent([], message_id="evt-1", raw_message=raw)
     record = inbound_record(event, tz=UTC)
@@ -276,71 +308,173 @@ def test_inbound_recall_event_without_chain_is_recorded():
     assert record["text"] == "[撤回] 撤回了一条消息"
     assert record["types"] == ["recall"]
     assert record["attachments"] == []
-    extra = record["extra"]["golem_event"]
-    assert extra["target_message_id"] == "9001"
-    assert extra["recalled_text"] == "撤" * 500
-    assert len(extra["recalled_text"]) == 500
-    assert len(extra["raw_xml"]) == 300
-    assert "huge" not in extra
+    assert "extra" not in record
+    meta = record["archive_event"]
+    assert meta["target_message_id"] == "9001"
+    assert meta["recalled_text"] == "撤" * 500
+    assert len(meta["recalled_text"]) == 500
+    assert len(meta["raw_xml"]) == 300
+    assert len(meta["operator_name"]) == 120
+    assert meta["member_revoke"] is False
+    assert meta["session_token"] == "[REDACTED]"
+    assert len(json.dumps(meta, ensure_ascii=False)) < 4096
+    raw_event = record["raw_event"]
+    assert raw_event["raw_notice"]["token"] == "[REDACTED]"
+    assert len(raw_event["raw_notice"]["items"]) <= 16
+    assert len(raw_event["raw_notice"]["text"]) <= 500
+    assert "archive_event" in raw_event
+    # 原始对象不被修改。
+    assert raw["archive_event"]["session_token"] == "archive-secret"
+    assert raw["raw_notice"]["items"] == list(range(50))
+    assert raw["untouched"]["nested"] == ["a"]
 
 
-def test_inbound_event_other_kind_uses_placeholder_and_limit():
+def test_inbound_archive_event_other_kind_uses_placeholder_and_limit():
     raw = {
-        "golem_event": {
+        "archive_event": {
             "kind": "member_join",
             "text": "长" * 500,
             "count": 2,
         }
     }
-    record = inbound_record(
-        FakeEvent([], raw_message=raw),
-        tz=UTC,
-    )
+    record = inbound_record(FakeEvent([], raw_message=raw), tz=UTC)
     assert record is not None
     assert record["text"].startswith("[事件:member_join]")
     assert len(record["text"]) <= len("[事件:member_join] ") + 200
     assert record["types"] == ["member_join"]
-    assert record["extra"]["golem_event"]["text"] == "长" * 200
-    assert record["extra"]["golem_event"]["count"] == 2
+    assert record["archive_event"]["text"] == "长" * 500
+    assert record["archive_event"]["count"] == 2
 
 
-def test_empty_chain_without_event_returns_none():
-    assert inbound_record(FakeEvent([]), tz=UTC) is None
-
-
-def test_outbound_record_uses_result_chain_with_attachments(tmp_path):
-    image_file = tmp_path / "reply.bin"
-    image_file.write_bytes(b"123456")
-    event = FakeEvent([Plain("我记住了")])
-    event._result = Result(
-        [Plain("我记住了"), Image(path=str(image_file), file=image_file.as_uri())]
-    )
-    record = outbound_record(event, tz=UTC, sender_name="机器人")
+def test_inbound_raw_only_event_without_chain_is_recorded():
+    raw = {"notice_type": "poke", "user": {"id": "u-1"}}
+    event = FakeEvent([], message_id="evt-raw", raw_message=raw)
+    record = inbound_record(event, tz=UTC)
     assert record is not None
-    assert record["direction"] == "out"
-    assert record["sender_id"] == "wxid_bot"
-    assert record["message_id"] == ""
-    assert record["text"] == "我记住了[图片]"
-    assert record["attachments"][0]["kind"] == "image"
-    assert record["attachments"][0]["size"] == 6
+    assert record["text"] == "[事件]"
+    assert record["types"] == ["event"]
+    assert record["raw_event"] == raw
+    assert "archive_event" not in record
+
+    attr_event = FakeEvent([], message_id="evt-attr")
+    attr_event.raw_message = {"ping": 1}
+    attr_record = inbound_record(attr_event, tz=UTC)
+    assert attr_record is not None
+    assert attr_record["raw_event"] == {"ping": 1}
 
 
-def test_extra_limits_serialized_size():
+def test_empty_chain_and_empty_raw_returns_none():
+    assert inbound_record(FakeEvent([]), tz=UTC) is None
+    assert inbound_record(FakeEvent([], raw_message={}), tz=UTC) is None
+    assert inbound_record(FakeEvent([], raw_message=""), tz=UTC) is None
+
+
+def test_raw_event_is_bounded_redacted_and_json_safe():
+    class RaisingStr:
+        def __str__(self):
+            raise RuntimeError("no str")
+
+    class LongStr:
+        def __str__(self):
+            return "Z" * 2000
+
     raw = {
-        "golem_event": {
+        "token": "secret-value",
+        "password": "p-value",
+        "Authorization": "Bearer abc",
+        "cookie": "sid-value",
+        "api_key": "k-value",
+        "secret_key": "sk-value",
+        "nested": {
+            "password": "nested-secret",
+            "list": list(range(100)),
+            "deep": {"a": {"b": {"c": {"d": "too deep"}}}},
+        },
+        "many": {f"k{index}": index for index in range(100)},
+        "long": "L" * 2000,
+        "weird": RaisingStr(),
+        "long_obj": LongStr(),
+    }
+    record = inbound_record(FakeEvent([Plain("hi")], raw_message=raw), tz=UTC)
+    assert record is not None
+    safe = record["raw_event"]
+    dumped = json.dumps(safe, ensure_ascii=False)
+    assert len(dumped) <= 4000
+    assert "secret-value" not in dumped
+    assert "p-value" not in dumped
+    assert "Bearer abc" not in dumped
+    assert "sid-value" not in dumped
+    assert "k-value" not in dumped
+    assert "sk-value" not in dumped
+    assert "nested-secret" not in dumped
+    assert safe["token"] == "[REDACTED]"
+    assert safe["password"] == "[REDACTED]"
+    assert safe["Authorization"] == "[REDACTED]"
+    assert safe["cookie"] == "[REDACTED]"
+    assert safe["api_key"] == "[REDACTED]"
+    assert safe["secret_key"] == "[REDACTED]"
+    assert safe["nested"]["password"] == "[REDACTED]"
+    assert len(safe["nested"]["list"]) <= 16
+    assert safe["nested"]["deep"]["a"]["b"] == "[TRUNCATED]"
+    assert len(safe["many"]) <= 32
+    assert len(safe["long"]) <= 500
+    assert isinstance(safe["weird"], str)
+    assert len(safe["long_obj"]) <= 500
+    # 不修改原对象。
+    assert raw["token"] == "secret-value"
+    assert raw["password"] == "p-value"
+    assert raw["nested"]["list"] == list(range(100))
+    assert raw["nested"]["password"] == "nested-secret"
+
+
+def test_raw_event_non_dict_values_degrade_safely():
+    list_record = inbound_record(
+        FakeEvent([Plain("列表事件")], raw_message=["a"] * 100),
+        tz=UTC,
+    )
+    assert list_record is not None
+    assert len(list_record["raw_event"]) <= 16
+
+    str_record = inbound_record(
+        FakeEvent([], raw_message="x" * 5000),
+        tz=UTC,
+    )
+    assert str_record is not None
+    assert str_record["text"] == "[事件]"
+    assert len(str_record["raw_event"]["value"]) <= 500
+
+
+def test_archive_event_and_raw_event_limits_serialized_size():
+    raw = {
+        "archive_event": {
             "kind": "recall",
             "text": "x" * 1000,
             "recalled_text": "y" * 5000,
             "operator_name": "z" * 1000,
-        }
+            "count": 3,
+            "flags": ["f"] * 30,
+        },
+        "raw_event": {
+            "token": "t" * 50,
+            "text": "q" * 5000,
+            "nested": {"a": {"b": {"c": {"d": "deep"}}}},
+        },
     }
     record = inbound_record(FakeEvent([], raw_message=raw), tz=UTC)
     assert record is not None
-    extra = record["extra"]["golem_event"]
-    assert len(extra["text"]) == 200
-    assert len(extra["recalled_text"]) == 500
-    assert len(extra["operator_name"]) == 120
-    assert len(json.dumps(record["extra"], ensure_ascii=False)) < 4096
+    meta = record["archive_event"]
+    assert len(meta["text"]) == 500
+    assert len(meta["recalled_text"]) == 500
+    assert len(meta["operator_name"]) == 120
+    assert meta["count"] == 3
+    assert len(meta["flags"]) <= 16
+    assert len(json.dumps(meta, ensure_ascii=False)) < 4096
+    nested_raw = record["raw_event"]["raw_event"]
+    assert nested_raw["token"] == "[REDACTED]"
+    assert len(nested_raw["text"]) <= 500
+    dumped_raw = json.dumps(record["raw_event"], ensure_ascii=False)
+    assert "t" * 50 not in dumped_raw
+    assert len(dumped_raw) <= 4000
 
 
 def test_inbound_and_outbound_record_group_name_is_clean_and_limited():
@@ -387,3 +521,26 @@ def test_inbound_and_outbound_record_group_name_is_clean_and_limited():
     empty_record = inbound_record(empty_group, tz=UTC)
     assert empty_record is not None
     assert "group_name" not in empty_record
+
+
+def test_outbound_record_uses_current_local_time_and_honors_explicit_now():
+    event = FakeEvent([Plain("触发回复")])
+    event._result = Result([Plain("机器人回复")])
+
+    before = datetime.now(UTC)
+    record = outbound_record(event, tz=UTC)
+    after = datetime.now(UTC)
+    assert record is not None
+    # 不再沿用入站事件的旧 timestamp（2025-12-01）。
+    assert record["day"] == before.strftime("%Y-%m-%d")
+    assert record["day"] != "2025-12-01"
+    recorded_ts = float(record["ts"])
+    assert before.timestamp() - 5 <= recorded_ts <= after.timestamp() + 5
+    assert abs(recorded_ts - time.time()) < 5
+
+    # 显式传入 now 时仍以调用方时间为准。
+    fixed = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    fixed_record = outbound_record(event, tz=UTC, now=fixed)
+    assert fixed_record is not None
+    assert fixed_record["day"] == "2026-01-02"
+    assert fixed_record["at"].startswith("2026-01-02T03:04:05")

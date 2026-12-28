@@ -24,6 +24,7 @@ from typing import Any
 
 from .index import ScopeIndex, normalize_text
 from .model import KIND_ENTITY, Entry, format_time
+from .scope import is_scope_allowed
 from .store import MemoryStore
 
 MAX_QUERY_BYTES = 1024
@@ -270,7 +271,6 @@ class MemoryService:
         self.allowed_scopes = [
             scope.strip() for scope in (allowed_scopes or []) if scope.strip()
         ]
-        self._cache: dict[str, tuple[int, ScopeIndex]] = {}
 
     # ---------- scope ----------
 
@@ -280,24 +280,16 @@ class MemoryService:
             raise InvalidArgs("scope 为空：无法从当前会话解析记忆作用域")
         if len(scope.encode("utf-8")) > MAX_SCOPE_BYTES:
             raise InvalidArgs("scope 过长")
-        if self.allowed_scopes and scope not in self.allowed_scopes:
+        if not is_scope_allowed(scope, self.allowed_scopes):
             raise ScopeNotAllowed(f"scope 不在允许列表：{scope}")
         return scope
 
     def _index(self, scope: str) -> ScopeIndex:
-        version = self.store.version(scope)
-        cached = self._cache.get(scope)
-        if cached is not None and cached[0] == version:
-            return cached[1]
-        index = ScopeIndex(self.store.list_entries(scope, include_archived=True))
-        self._cache[scope] = (version, index)
-        return index
+        # 复用 store 的按 version 缓存（跨 MemoryService 实例共享）。
+        return self.store.scope_index(scope)
 
     def invalidate(self, scope: str | None = None) -> None:
-        if scope is None:
-            self._cache.clear()
-        else:
-            self._cache.pop(scope, None)
+        self.store.invalidate(scope)
 
     # ---------- 检索 ----------
 

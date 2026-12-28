@@ -169,8 +169,9 @@ def auto_merge_scope(
 ) -> list[dict]:
     """合并一个 scope 里评分 >= 阈值且 ``auto`` 的重复档案。
 
-    每对合并前先备份；保留更老的档案（同秒看 ID）。失败一对不影响其余，
-    返回实际合并记录，供管理页/日志展示。
+    每轮去重只在第一次真正合并前备份一次整个 scope（同一轮所有合并共享该
+    备份）；保留更老的档案（同秒看 ID）。失败一对不影响其余，返回实际合并
+    记录，供管理页/日志展示。
     """
     entries = store.list_entries(scope, include_archived=True)
     pairs = dedupe_pairs(entries)
@@ -186,6 +187,7 @@ def auto_merge_scope(
         return entry_id
 
     merged: list[dict] = []
+    backup_done = False
     for pair in pairs:
         if not pair.auto or pair.score < auto_merge_score:
             continue
@@ -216,10 +218,13 @@ def auto_merge_scope(
             if into_id == from_id:
                 continue
         reason = f"每日去重：评分 {pair.score:.2f}（{' / '.join(pair.reasons)}）"
-        try:
-            backup_scope(store, scope, reason, suffix="dedupe", now=now)
-        except (OSError, ValueError):
-            continue
+        if not backup_done:
+            try:
+                backup_scope(store, scope, reason, suffix="dedupe", now=now)
+            except (OSError, ValueError):
+                # 备份失败时不做任何合并，避免无法撤销。
+                break
+            backup_done = True
         try:
             store.merge(scope, from_id, into_id, reason)
         except (OSError, RuntimeError):

@@ -29,10 +29,23 @@ const state = {
   findLoading: false,
   focusRequest: null,
   messageToken: 0,
+  daysToken: 0,
+  sessionsToken: 0,
+  overviewToken: 0,
+  findToken: 0,
+  previewToken: 0,
+  loadingMessages: false,
+  messageController: null,
+  sessionsSignature: "",
+  dayOptionsSignature: "",
+  findScopeSignature: "",
+  recordByRef: new Map(),
 };
 
 const els = {
   roleBadge: document.getElementById("roleBadge"),
+  refreshNamesBtn: document.getElementById("refreshNamesBtn"),
+  backfillRemoteBtn: document.getElementById("backfillRemoteBtn"),
   refreshBtn: document.getElementById("refreshBtn"),
   overview: document.getElementById("overview"),
   sessionCount: document.getElementById("sessionCount"),
@@ -71,6 +84,7 @@ const ATT_REASONS = {
   not_found: "本地文件已不存在",
   not_file: "路径不是文件",
   invalid_attachment: "附件元数据无效",
+  remote_only: "仅远端链接（未归档）",
 };
 
 function esc(value) {
@@ -124,19 +138,67 @@ function sessionLabel(scope) {
   return row && row.label ? row.label : scope;
 }
 
+function isAbortError(error) {
+  return !!error && (error.name === "AbortError" || error.code === 20);
+}
+
+function isElement(target) {
+  return typeof Element !== "undefined" && target instanceof Element;
+}
+
+function replaceQuery(params) {
+  try {
+    const url = new URL(location.href);
+    for (const [key, value] of Object.entries(params || {})) {
+      if (value == null || value === "") url.searchParams.delete(key);
+      else url.searchParams.set(key, value);
+    }
+    history.replaceState(null, "", url);
+  } catch (error) {
+    // 某些受限环境不允许改地址，不影响页面功能。
+  }
+}
+
 function updateRoleBadge() {
   els.roleBadge.textContent = state.isAdmin ? "管理员 · 可导出" : "只读";
   els.roleBadge.className = "badge" + (state.isAdmin ? " ok" : "");
   updateExportButton();
+  updateRefreshNamesButton();
+  updateBackfillRemoteButton();
+}
+
+function updateRefreshNamesButton() {
+  els.refreshNamesBtn.hidden = !state.isAdmin;
+}
+
+function updateBackfillRemoteButton() {
+  els.backfillRemoteBtn.hidden = !state.isAdmin;
 }
 
 function updateExportButton() {
   els.exportBtn.hidden = !(state.isAdmin && state.selectedScope && state.selectedDay);
 }
 
-// ---------- API ----------
+// ---------- API（带短期 GET 缓存与并发去重） ----------
 
-async function requestJSON(method, endpoint, params, payload) {
+let cacheEpoch = 0;
+const getCache = new Map();
+const inflightGets = new Map();
+const GET_CACHE_LIMIT = 80;
+
+function clearGetCache() {
+  cacheEpoch += 1;
+  getCache.clear();
+}
+
+function stableKey(endpoint, params) {
+  const entries = Object.entries(params || {})
+    .filter(([, value]) => value !== undefined && value !== null)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return endpoint + "?" + entries.map(([key, value]) => `${key}=${String(value)}`).join("&");
+}
+
+async function requestJSON(method, endpoint, params, payload, options) {
   if (bridge) {
     if (typeof bridge.ready === "function") await bridge.ready();
     if (method === "GET") return (await bridge.apiGet(endpoint, params || {})) || {};
@@ -146,12 +208,13 @@ async function requestJSON(method, endpoint, params, payload) {
   if (params && Object.keys(params).length) {
     url += "?" + new URLSearchParams(params).toString();
   }
-  const options = { method, credentials: "same-origin", headers: {} };
+  const fetchOptions = { method, credentials: "same-origin", headers: {} };
+  if (options && options.signal) fetchOptions.signal = options.signal;
   if (payload != null) {
-    options.headers["Content-Type"] = "application/json";
-    options.body = JSON.stringify(payload);
+    fetchOptions.headers["Content-Type"] = "application/json";
+    fetchOptions.body = JSON.stringify(payload);
   }
-  const response = await fetch(url, options);
+  const response = await fetch(url, fetchOptions);
   const data = await response.json().catch(() => ({}));
   if (!response.ok || data.status === "error") {
     throw new Error(data.message || ("HTTP " + response.status));
@@ -159,11 +222,46 @@ async function requestJSON(method, endpoint, params, payload) {
   return data;
 }
 
-async function apiGet(endpoint, params) {
-  return requestJSON("GET", endpoint, params || {});
+async function apiGet(endpoint, params, options) {
+  return requestJSON("GET", endpoint, params || {}, undefined, options);
+}
+
+async function apiGetCached(endpoint, params, options = {}) {
+  const ttl = Number(options.ttl) || 0;
+  const key = stableKey(endpoint, params);
+  const now = Date.now();
+  if (ttl > 0) {
+    const hit = getCache.get(key);
+    if (hit && hit.expires > now) return hit.data;
+  }
+  const dedupe = !options.signal;
+  if (dedupe && inflightGets.has(key)) return inflightGets.get(key);
+  const epoch = cacheEpoch;
+  const promise = requestJSON("GET", endpoint, params || {}, undefined, options.signal ? { signal: options.signal } : undefined)
+    .then((data) => {
+      if (ttl > 0 && epoch === cacheEpoch) {
+        if (getCache.size >= GET_CACHE_LIMIT) {
+          const oldest = getCache.keys().next().value;
+          if (oldest !== undefined) getCache.delete(oldest);
+        }
+        getCache.set(key, { data, expires: Date.now() + ttl });
+      }
+      return data;
+    })
+    .finally(() => {
+      if (dedupe && inflightGets.get(key) === promise) inflightGets.delete(key);
+    });
+  if (dedupe) inflightGets.set(key, promise);
+  return promise;
+}
+
+async function apiPost(endpoint, payload) {
+  return requestJSON("POST", endpoint, {}, payload || {});
 }
 
 // ---------- 页内对话框 ----------
+
+let modalReturnFocus = null;
 
 function setModalActions(actions) {
   els.modalActions.innerHTML = "";
@@ -181,27 +279,63 @@ function setModalActions(actions) {
     });
     els.modalActions.appendChild(button);
   }
+  if (!els.modal.hidden) {
+    const active = document.activeElement;
+    if (!active || !els.modal.contains(active) || active === document.body) {
+      const first = els.modalActions.querySelector("button");
+      if (first) first.focus();
+    }
+  }
 }
 
 function openModal({ title, body, actions }) {
+  if (els.modal.hidden) {
+    modalReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
   els.modalTitle.textContent = title;
   els.modalBody.innerHTML = "";
   if (body instanceof Node) els.modalBody.appendChild(body);
   else els.modalBody.innerHTML = body || "";
   setModalActions(actions || [{ label: "关闭", cls: "ghost", onClick: closeModal }]);
   els.modal.hidden = false;
+  const first = els.modalActions.querySelector("button");
+  if (first) first.focus();
+  else els.modal.focus();
 }
 
 function closeModal() {
+  state.previewToken += 1;
   els.modal.hidden = true;
   els.modalBody.innerHTML = "";
+  const target = modalReturnFocus;
+  modalReturnFocus = null;
+  if (target && target.isConnected && typeof target.focus === "function") target.focus();
 }
 
 els.modal.addEventListener("click", (event) => {
   if (event.target === els.modal) closeModal();
 });
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && !els.modal.hidden) closeModal();
+  if (els.modal.hidden) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeModal();
+    return;
+  }
+  if (event.key !== "Tab") return;
+  const focusable = Array.from(
+    els.modal.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')
+  ).filter((el) => !el.disabled && el.getClientRects().length > 0);
+  if (!focusable.length) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
 });
 
 // ---------- 概览 ----------
@@ -209,6 +343,7 @@ document.addEventListener("keydown", (event) => {
 function renderError(container, message, retry) {
   const box = document.createElement("div");
   box.className = "error-box";
+  box.setAttribute("role", "alert");
   const text = document.createElement("span");
   text.textContent = message;
   box.appendChild(text);
@@ -258,77 +393,136 @@ function renderOverview(data) {
   const media = data.media || {};
   const counts = data.counts || {};
   const scan = data.scan || {};
-  const truncated = scan.truncated ? `+` : "";
-  const scanNote = scan.truncated
-    ? `<span class="badge warn">统计已截断（${esc(scan.truncated_reason || "预算")}）</span>`
-    : "";
+  const sizeGuard = data.size_guard || {};
+  const contract = data.contract || {};
   const capture = data.capture_enabled === true ? "开启" : (data.capture_enabled === false ? "关闭" : "未知");
+  const sizeWarn = Array.isArray(sizeGuard.warnings) && sizeGuard.warnings.length > 0;
+  const disk = sizeGuard.disk || {};
+  const sizeTile = sizeGuard.total
+    ? tile(
+        "归档体积 / 磁盘",
+        (sizeWarn ? '<span class="badge warn">超出阈值</span>' : '<span class="badge ok">正常</span>'),
+        `${esc(sizeGuard.total.human || "-")}${disk.enabled && !disk.error ? ` · 磁盘已用 ${esc(disk.used_percent ?? 0)}%` : ""}`
+      )
+    : "";
+  const contractTile = contract && typeof contract === "object" && "ok" in contract
+    ? tile(
+        "跨插件读取契约",
+        contract.ok
+          ? `<span class="badge ok">兼容</span>`
+          : `<span class="badge warn">不兼容</span>`,
+        `schema v${esc(contract.schema_version ?? "-")} · 抽样 ${esc(contract.records_checked ?? 0)} 条${contract.truncated ? "（已截断）" : ""}`
+      )
+    : "";
+  const guardBanner = sizeWarn
+    ? `<div class="overview-foot warn-banner">⚠ ${sizeGuard.warnings.map((w) => esc(w)).join("；")}（仅为告警，不会自动删除任何数据）</div>`
+    : "";
   els.overview.innerHTML = `
     <div class="overview-grid">
       ${tile("会话数", esc(stats.scopes ?? 0), `${esc(stats.days ?? 0)} 个有记录的天`)}
       ${tile("文件数", esc(stats.files ?? 0), `共 ${esc(humanSize(stats.bytes))}`)}
-      ${tile("消息数", esc(counts.records ?? 0) + truncated, scan.truncated ? "扫描达到预算上限" : "完整统计（受预算限制）")}
+      ${tile("消息数", esc(counts.records ?? 0), "完整统计（增量缓存）")}
       ${tile("媒体附件数", esc(counts.attachments ?? 0), `含附件消息 ${esc(counts.with_attachments ?? 0)} 条`)}
       ${tile("media 目录", esc(media.files ?? 0) + " 个文件", esc(humanSize(media.bytes)))}
       ${tile("采集开关", `<span class="badge ${capture === "开启" ? "ok" : "warn"}">${esc(capture)}</span>`)}
+      ${sizeTile}
+      ${contractTile}
       ${tile("归档数据目录", esc(data.data_dir || ""), `消息目录：${esc(data.messages_dir || "")}`, true)}
       ${tile("迁移状态", `<span class="tile-value small">${migrationText(data.migration)}</span>`)}
     </div>
+    ${guardBanner}
     <div class="overview-foot">
-      ${scanNote}
-      <span>统计耗时 ${esc(scan.elapsed_ms ?? 0)} ms；filter/find 接口均有扫描量与耗时上限，达到上限时会在结果中标注“已截断”。</span>
+      <span>统计耗时 ${esc(scan.elapsed_ms ?? 0)} ms；概览与会话计数采用增量缓存，完整统计不再截断。</span>
     </div>`;
 }
 
 async function loadOverview() {
+  const token = ++state.overviewToken;
+  els.overview.setAttribute("aria-busy", "true");
   els.overview.innerHTML = '<p class="empty loading">正在读取归档概览…</p>';
   try {
-    const data = await apiGet("stats");
+    const data = await apiGetCached("stats", {}, { ttl: 15000 });
+    if (token !== state.overviewToken) return false;
     renderOverview(data);
+    return true;
   } catch (error) {
+    if (token !== state.overviewToken) return false;
     renderError(els.overview, "读取归档概览失败：" + error.message, () => loadOverview());
+    return false;
+  } finally {
+    if (token === state.overviewToken) els.overview.removeAttribute("aria-busy");
   }
 }
 
 // ---------- 会话列表 ----------
 
+function updateActiveSession() {
+  for (const button of els.sessionList.querySelectorAll(".session-row")) {
+    const active = button.dataset.scope === state.selectedScope;
+    button.classList.toggle("active", active);
+    if (active) button.setAttribute("aria-current", "true");
+    else button.removeAttribute("aria-current");
+  }
+}
+
 function renderSessions() {
   els.sessionCount.textContent = state.sessions.length ? `${state.sessions.length} 个` : "";
   if (!state.sessions.length) {
     els.sessionList.innerHTML = '<p class="empty">还没有归档消息。</p>';
+    state.sessionsSignature = "";
     return;
   }
-  els.sessionList.innerHTML = "";
-  for (const row of state.sessions) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "session-row" + (row.id === state.selectedScope ? " active" : "");
-    const title = row.label || row.id;
-    const countSuffix = row.counts_truncated ? "+" : "";
-    button.innerHTML = `
-      <span class="session-name">${esc(title)}</span>
-      ${row.label ? `<span class="session-id">${esc(row.id)}</span>` : ""}
-      <span class="session-meta">${row.day_count} 天 · ${row.message_count}${countSuffix} 条消息 · ${row.attachment_count} 个附件 · 最近 ${esc(row.latest_day || "—")}</span>`;
-    button.addEventListener("click", () => selectSession(row.id));
-    els.sessionList.appendChild(button);
+  const signature = state.sessions.map((row) => [
+    row.id,
+    row.label || "",
+    row.day_count,
+    row.message_count,
+    row.attachment_count,
+    row.latest_day || "",
+    row.counts_truncated ? 1 : 0,
+  ].join("\u0001")).join("\u0002");
+  if (signature !== state.sessionsSignature) {
+    const scrollTop = els.sessionList.scrollTop;
+    els.sessionList.innerHTML = state.sessions.map((row) => {
+      const title = row.label || row.id;
+      const countSuffix = row.counts_truncated ? "+" : "";
+      return `
+      <button type="button" class="session-row" data-scope="${esc(row.id)}">
+        <span class="session-name">${esc(title)}</span>
+        ${row.label ? `<span class="session-id">${esc(row.id)}</span>` : ""}
+        <span class="session-meta">${esc(row.day_count)} 天 · ${esc(row.message_count)}${countSuffix} 条消息 · ${esc(row.attachment_count)} 个附件 · 最近 ${esc(row.latest_day || "—")}</span>
+      </button>`;
+    }).join("");
+    state.sessionsSignature = signature;
+    els.sessionList.scrollTop = scrollTop;
   }
+  updateActiveSession();
 }
 
 function populateFindScopes() {
   const current = els.findScope.value || "all";
-  els.findScope.innerHTML = '<option value="all">所有会话</option>'
-    + state.sessions
-      .map((row) => `<option value="${esc(row.id)}">${esc(row.label || row.id)}</option>`)
-      .join("");
+  const signature = state.sessions
+    .map((row) => `${row.id}\u0001${row.label || ""}`)
+    .join("\u0002");
+  if (signature !== state.findScopeSignature) {
+    els.findScope.innerHTML = '<option value="all">所有会话</option>'
+      + state.sessions
+        .map((row) => `<option value="${esc(row.id)}">${esc(row.label || row.id)}</option>`)
+        .join("");
+    state.findScopeSignature = signature;
+  }
   els.findScope.value = state.sessions.some((row) => row.id === current) || current === "all"
     ? current
     : "all";
 }
 
 async function loadSessions(preferredScope = "") {
-  els.sessionList.innerHTML = '<p class="empty loading">加载会话列表…</p>';
+  const token = ++state.sessionsToken;
+  if (!state.sessions.length) els.sessionList.innerHTML = '<p class="empty loading">加载会话列表…</p>';
+  els.sessionList.setAttribute("aria-busy", "true");
   try {
-    const data = await apiGet("sessions");
+    const data = await apiGetCached("sessions", {}, { ttl: 15000 });
+    if (token !== state.sessionsToken) return false;
     state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
     if (data.isAdmin === true) state.isAdmin = true;
     updateRoleBadge();
@@ -338,9 +532,10 @@ async function loadSessions(preferredScope = "") {
       state.selectedDay = "";
       state.days = [];
       state.records = [];
+      invalidateMessageRequest();
       renderSessions();
       renderNoSession();
-      return;
+      return true;
     }
     const params = new URLSearchParams(location.search);
     const wanted = preferredScope
@@ -364,8 +559,13 @@ async function loadSessions(preferredScope = "") {
       ? state.selectedDay
       : (params.get("day") || "");
     await loadDays(chosen.id, preferredDay);
+    return true;
   } catch (error) {
+    if (token !== state.sessionsToken) return false;
     renderError(els.sessionList, "加载会话失败：" + error.message, () => loadSessions(preferredScope));
+    return false;
+  } finally {
+    if (token === state.sessionsToken) els.sessionList.removeAttribute("aria-busy");
   }
 }
 
@@ -374,10 +574,12 @@ function renderNoSession() {
   els.sessionMeta.textContent = "";
   els.daySelect.innerHTML = "";
   els.daySelect.disabled = true;
+  state.dayOptionsSignature = null;
   els.prevDayBtn.disabled = true;
   els.nextDayBtn.disabled = true;
   els.dayMeta.textContent = "";
   els.listInfo.textContent = "";
+  els.messageList.classList.remove("busy");
   els.messageList.innerHTML = '<p class="empty">还没有归档消息。</p>';
   els.pager.innerHTML = "";
   updateExportButton();
@@ -398,11 +600,8 @@ function selectSession(scope) {
   state.findInfo = null;
   els.findResults.hidden = true;
   els.findResults.innerHTML = "";
-  renderSessions();
-  const url = new URL(location.href);
-  url.searchParams.set("scope", scope);
-  url.searchParams.delete("day");
-  history.replaceState(null, "", url);
+  updateActiveSession();
+  replaceQuery({ scope, day: null });
   loadDays(scope, "").catch(() => {});
 }
 
@@ -419,19 +618,31 @@ function renderSessionHeader() {
   }
 }
 
-function renderDayControls() {
+function renderDayOptions() {
   const days = state.days;
-  els.daySelect.innerHTML = days.length
-    ? days.map((row) => {
-      const counts = row.counts;
-      const label = counts
-        ? `${row.day}（${counts.total} 条）`
-        : `${row.day}（未统计）`;
-      return `<option value="${esc(row.day)}">${esc(label)}</option>`;
-    }).join("")
-    : '<option value="">没有日期</option>';
+  const signature = days.length
+    ? days.map((row) => `${row.day}\u0001${row.counts ? row.counts.total : ""}\u0001${row.counts ? 1 : 0}`).join("\u0002")
+    : "empty";
+  if (signature !== state.dayOptionsSignature) {
+    els.daySelect.innerHTML = days.length
+      ? days.map((row) => {
+        const counts = row.counts;
+        const label = counts
+          ? `${row.day}（${counts.total} 条）`
+          : `${row.day}（未统计）`;
+        return `<option value="${esc(row.day)}">${esc(label)}</option>`;
+      }).join("")
+      : '<option value="">没有日期</option>';
+    state.dayOptionsSignature = signature;
+  }
   els.daySelect.disabled = !days.length;
+}
+
+function renderDaySelection() {
+  const days = state.days;
   if (state.selectedDay) els.daySelect.value = state.selectedDay;
+  else if (days.length) els.daySelect.value = "";
+  else els.daySelect.value = "";
   const index = days.findIndex((row) => row.day === state.selectedDay);
   // 前一天 = 更早的日期（列表按新→旧），后一天 = 更新的日期。
   els.prevDayBtn.disabled = index < 0 || index >= days.length - 1;
@@ -449,10 +660,27 @@ function renderDayControls() {
   updateExportButton();
 }
 
+function invalidateMessageRequest() {
+  state.messageToken += 1;
+  if (state.messageController) {
+    state.messageController.abort();
+    state.messageController = null;
+  }
+  state.loadingMessages = false;
+  if (els.messageList) {
+    els.messageList.classList.remove("busy");
+    els.messageList.removeAttribute("aria-busy");
+  }
+  if (els.pager) els.pager.classList.remove("busy");
+}
+
 async function loadDays(scope, preferredDay = "", focusRef = null) {
+  const token = ++state.daysToken;
+  invalidateMessageRequest();
   renderSessionHeader();
   els.daySelect.disabled = true;
   els.daySelect.innerHTML = '<option value="">读取中…</option>';
+  state.dayOptionsSignature = null;
   els.prevDayBtn.disabled = true;
   els.nextDayBtn.disabled = true;
   els.dayMeta.textContent = "";
@@ -461,8 +689,8 @@ async function loadDays(scope, preferredDay = "", focusRef = null) {
   els.pager.innerHTML = "";
   updateExportButton();
   try {
-    const data = await apiGet("days", { scope });
-    if (state.selectedScope !== scope) return;
+    const data = await apiGetCached("days", { scope }, { ttl: 15000 });
+    if (token !== state.daysToken || state.selectedScope !== scope) return;
     state.days = Array.isArray(data.days) ? data.days : [];
     const exists = state.days.some((row) => row.day === preferredDay);
     state.selectedDay = exists
@@ -481,30 +709,27 @@ async function loadDays(scope, preferredDay = "", focusRef = null) {
     } else {
       state.focusRequest = null;
     }
-    renderDayControls();
+    renderDayOptions();
+    renderDaySelection();
     if (!state.selectedDay) {
       els.messageList.innerHTML = '<p class="empty">这个会话没有归档消息。</p>';
       return;
     }
-    const url = new URL(location.href);
-    url.searchParams.set("scope", scope);
-    url.searchParams.set("day", state.selectedDay);
-    history.replaceState(null, "", url);
+    replaceQuery({ scope, day: state.selectedDay });
     await loadMessages();
   } catch (error) {
+    if (token !== state.daysToken || state.selectedScope !== scope) return;
     renderError(els.messageList, "读取日期失败：" + error.message, () => loadDays(scope, preferredDay, focusRef));
   }
 }
 
 function selectDay(day) {
+  if (!day) return;
   state.selectedDay = day;
   state.offset = 0;
   state.focusRequest = null;
-  renderDayControls();
-  const url = new URL(location.href);
-  url.searchParams.set("scope", state.selectedScope);
-  url.searchParams.set("day", day);
-  history.replaceState(null, "", url);
+  renderDaySelection();
+  replaceQuery({ scope: state.selectedScope, day });
   loadMessages().catch(() => {});
 }
 
@@ -521,16 +746,31 @@ function clearFilterState(clearInputs = true) {
   }
 }
 
+function syncPagerDisabled() {
+  const busy = state.loadingMessages;
+  const prev = document.getElementById("prevPage");
+  if (prev) prev.disabled = busy || state.offset <= 0;
+  const next = document.getElementById("nextPage");
+  if (next) {
+    const end = Math.min(state.offset + state.records.length, state.total);
+    next.disabled = busy || end >= state.total;
+  }
+  const sizeSelect = document.getElementById("pageSizeSelect");
+  if (sizeSelect) sizeSelect.disabled = busy;
+}
+
 async function loadMessages() {
   if (!state.selectedScope) return;
-  const token = ++state.messageToken;
+  invalidateMessageRequest();
+  const token = state.messageToken;
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  state.messageController = controller;
+  const scope = state.selectedScope;
+  const day = state.selectedDay || "";
+  const limit = state.limit;
+  const offset = state.offset;
   const q = state.q;
-  const params = {
-    scope: state.selectedScope,
-    day: state.selectedDay || "",
-    limit: String(state.limit),
-    offset: String(state.offset),
-  };
+  const params = { scope, day, limit: String(limit), offset: String(offset) };
   if (q) {
     params.q = q;
     if (state.rangeStart && state.rangeEnd) {
@@ -538,9 +778,22 @@ async function loadMessages() {
       params.end = state.rangeEnd;
     }
   }
-  els.messageList.innerHTML = '<p class="empty loading">加载消息中…</p>';
+  state.loadingMessages = true;
+  els.messageList.setAttribute("aria-busy", "true");
+  const hasRows = els.messageList.querySelector(".msg") !== null;
+  if (hasRows) {
+    els.messageList.classList.add("busy");
+  } else {
+    els.messageList.classList.remove("busy");
+    els.messageList.innerHTML = '<p class="empty loading">加载消息中…</p>';
+  }
+  els.pager.classList.add("busy");
+  syncPagerDisabled();
   try {
-    const data = await apiGet("messages", params);
+    const data = await apiGetCached("messages", params, {
+      ttl: 10000,
+      signal: controller ? controller.signal : undefined,
+    });
     if (token !== state.messageToken) return;
     state.msgInfo = data;
     state.records = Array.isArray(data.records) ? data.records : [];
@@ -566,11 +819,21 @@ async function loadMessages() {
     renderPager();
   } catch (error) {
     if (token !== state.messageToken) return;
+    if (isAbortError(error)) return;
     state.records = [];
     state.total = 0;
     els.listInfo.textContent = "";
     els.pager.innerHTML = "";
     renderError(els.messageList, "加载消息失败：" + error.message, () => loadMessages());
+  } finally {
+    if (token === state.messageToken) {
+      state.loadingMessages = false;
+      state.messageController = null;
+      els.messageList.classList.remove("busy");
+      els.messageList.removeAttribute("aria-busy");
+      els.pager.classList.remove("busy");
+      syncPagerDisabled();
+    }
   }
 }
 
@@ -599,34 +862,156 @@ function renderListInfo() {
 
 function attachmentMetaText(att) {
   const pieces = [att.kind || "附件", humanSize(att.size)];
-  if (att.source === "archive_path") pieces.push("归档副本");
+  if (att.remote && !att.available) pieces.push("远端未归档");
+  else if (att.source === "archive_path") pieces.push("归档副本");
   else if (att.source === "path") pieces.push("记录路径");
   if (att.mime) pieces.push(att.mime);
   return pieces.join(" · ");
 }
 
-async function fetchThumbnail(record, att, container) {
-  try {
-    const data = await apiGet("attachment", {
-      scope: record.scope,
-      day: record.day,
-      ref: String(record.ref),
-      idx: String(att.index),
-      inline: "1",
-      thumb: "1",
-    });
-    if (!container.isConnected) return;
-    if (data.inline && data.inline.base64) {
-      const img = document.createElement("img");
-      img.alt = att.display_name || "图片预览";
-      img.src = `data:${data.inline.mime};base64,${data.inline.base64}`;
-      container.innerHTML = "";
-      container.appendChild(img);
-    } else {
-      container.textContent = data.inline_error || "无法预览";
+// ---------- 图片缩略图：IntersectionObserver 懒加载 + 并发限流 + 缓存 ----------
+
+const THUMB_CONCURRENCY = 4;
+const THUMB_CACHE_LIMIT = 300;
+const thumbCache = new Map();
+const thumbInflight = new Map();
+const thumbQueue = [];
+const thumbElMeta = new WeakMap();
+let thumbActive = 0;
+let thumbObserver = null;
+let thumbEpoch = 0;
+
+function thumbKey(record, att) {
+  return `${record.scope}|${record.day}|${record.ref}|${att.index}`;
+}
+
+function clearThumbCache() {
+  thumbEpoch += 1;
+  thumbCache.clear();
+}
+
+function thumbCacheSet(key, data) {
+  if (thumbCache.size >= THUMB_CACHE_LIMIT) {
+    const oldest = thumbCache.keys().next().value;
+    if (oldest !== undefined) thumbCache.delete(oldest);
+  }
+  thumbCache.set(key, data);
+}
+
+function ensureThumbObserver() {
+  if (thumbObserver) return thumbObserver;
+  if (typeof IntersectionObserver !== "function") return null;
+  thumbObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      const el = entry.target;
+      thumbObserver.unobserve(el);
+      const meta = thumbElMeta.get(el);
+      if (meta) {
+        thumbElMeta.delete(el);
+        enqueueThumb(meta, el);
+      }
     }
-  } catch (error) {
-    if (container.isConnected) container.textContent = "预览加载失败";
+  }, { rootMargin: "240px 0px" });
+  return thumbObserver;
+}
+
+function applyThumbnail(container, att, data) {
+  if (!container.isConnected) return;
+  const inline = data && data.inline;
+  if (!inline || !inline.base64) {
+    container.textContent = (data && data.inline_error) || "无法预览";
+    return;
+  }
+  const img = document.createElement("img");
+  img.alt = att.display_name || "图片预览";
+  img.decoding = "async";
+  img.src = `data:${inline.mime};base64,${inline.base64}`;
+  container.textContent = "";
+  container.appendChild(img);
+}
+
+function fetchThumbData(meta) {
+  const key = meta.key;
+  if (thumbInflight.has(key)) return thumbInflight.get(key);
+  const epoch = thumbEpoch;
+  const record = meta.record;
+  const att = meta.att;
+  const promise = apiGet("attachment", {
+    scope: record.scope,
+    day: record.day,
+    ref: String(record.ref),
+    idx: String(att.index),
+    inline: "1",
+    thumb: "1",
+  }).then((data) => {
+    const result = data && data.inline && data.inline.base64
+      ? { ok: true, data }
+      : { ok: false, data, message: (data && data.inline_error) || "无法预览" };
+    if (result.ok && epoch === thumbEpoch) thumbCacheSet(key, data);
+    return result;
+  }).catch(() => ({ ok: false, message: "预览加载失败" }))
+    .finally(() => {
+      if (thumbInflight.get(key) === promise) thumbInflight.delete(key);
+    });
+  thumbInflight.set(key, promise);
+  return promise;
+}
+
+function pumpThumbQueue() {
+  while (thumbActive < THUMB_CONCURRENCY && thumbQueue.length) {
+    const job = thumbQueue.shift();
+    if (!job.container.isConnected) continue;
+    if (thumbCache.has(job.meta.key)) {
+      applyThumbnail(job.container, job.meta.att, thumbCache.get(job.meta.key));
+      continue;
+    }
+    thumbActive += 1;
+    fetchThumbData(job.meta)
+      .then((result) => {
+        if (result.ok) applyThumbnail(job.container, job.meta.att, result.data);
+        else if (job.container.isConnected) job.container.textContent = result.message || "无法预览";
+      })
+      .finally(() => {
+        thumbActive -= 1;
+        pumpThumbQueue();
+      });
+  }
+}
+
+function enqueueThumb(meta, container) {
+  if (!container.isConnected) return;
+  if (thumbCache.has(meta.key)) {
+    applyThumbnail(container, meta.att, thumbCache.get(meta.key));
+    return;
+  }
+  thumbQueue.push({ meta, container });
+  pumpThumbQueue();
+}
+
+function setupMessageThumbs() {
+  if (thumbObserver) thumbObserver.disconnect();
+  const observer = ensureThumbObserver();
+  for (const el of els.messageList.querySelectorAll(".att-thumb[data-thumb-key]")) {
+    const msg = el.closest(".msg");
+    if (!msg) continue;
+    const record = state.recordByRef.get(String(msg.dataset.ref));
+    if (!record) continue;
+    const idx = Number(el.dataset.attIdx);
+    const att = (record.attachments || []).find((item) => Number(item.index) === idx);
+    if (!att) continue;
+    const key = el.dataset.thumbKey || thumbKey(record, att);
+    if (thumbCache.has(key)) {
+      applyThumbnail(el, att, thumbCache.get(key));
+      continue;
+    }
+    const meta = { key, record, att };
+    if (observer) {
+      thumbElMeta.set(el, meta);
+      observer.observe(el);
+    } else {
+      enqueueThumb(meta, el);
+    }
   }
 }
 
@@ -661,126 +1046,104 @@ async function downloadAttachment(record, att) {
   toast("已开始下载：" + filename);
 }
 
-function buildAttachmentCard(record, att) {
-  const card = document.createElement("div");
-  card.className = "att";
-
-  const title = document.createElement("div");
-  title.className = "att-title";
-  title.textContent = att.display_name || att.name || `附件 ${att.index + 1}`;
-  card.appendChild(title);
-
-  const meta = document.createElement("div");
-  meta.className = "att-meta";
-  meta.textContent = attachmentMetaText(att);
-  if (att.sha256) meta.title = `sha256: ${att.sha256}`;
-  card.appendChild(meta);
+function buildAttachmentHtml(record, att) {
+  const idx = Number.isInteger(att.index) ? att.index : 0;
+  const title = att.display_name || att.name || `附件 ${idx + 1}`;
+  let html = `<div class="att-title">${esc(title)}</div>`;
+  html += `<div class="att-meta"${att.sha256 ? ` title="sha256: ${esc(att.sha256)}"` : ""}>${esc(attachmentMetaText(att))}</div>`;
 
   if (!att.available) {
-    const unavailable = document.createElement("div");
-    unavailable.className = "att-unavailable";
-    unavailable.textContent = "文件不可用" + (att.reason ? `（${ATT_REASONS[att.reason] || att.reason}）` : "");
-    card.appendChild(unavailable);
-    return card;
-  }
-
-  if (att.is_image) {
-    const thumb = document.createElement("div");
-    thumb.className = "att-thumb";
-    thumb.textContent = "加载缩略图…";
-    thumb.title = "点击查看大图";
-    thumb.addEventListener("click", () => previewAttachment(record, att));
-    card.appendChild(thumb);
-    fetchThumbnail(record, att, thumb);
-  }
-
-  const actions = document.createElement("div");
-  actions.className = "att-actions";
-  if (att.is_image) {
-    const preview = document.createElement("button");
-    preview.type = "button";
-    preview.className = "btn tiny ghost";
-    preview.textContent = "预览";
-    preview.addEventListener("click", () => previewAttachment(record, att));
-    actions.appendChild(preview);
-  }
-  const download = document.createElement("button");
-  download.type = "button";
-  download.className = "btn tiny ghost";
-  download.textContent = "下载";
-  download.addEventListener("click", async () => {
-    try {
-      await downloadAttachment(record, att);
-    } catch (error) {
-      toast("下载失败：" + error.message);
+    if (att.remote && att.url) {
+      html += `<div class="att-remote"><span>远端媒体（未归档）</span>`
+        + `<a href="${esc(att.url)}" target="_blank" rel="noopener noreferrer">打开远端链接</a></div>`;
+    } else {
+      html += `<div class="att-unavailable">${esc("文件不可用" + (att.reason ? `（${ATT_REASONS[att.reason] || att.reason}）` : ""))}</div>`;
     }
-  });
-  actions.appendChild(download);
-  card.appendChild(actions);
-  return card;
+    return `<div class="att">${html}</div>`;
+  }
+
+  if (att.is_image) {
+    const key = thumbKey(record, att);
+    html += `<button type="button" class="att-thumb" data-action="preview" data-att-idx="${esc(idx)}" data-thumb-key="${esc(key)}" title="点击查看大图" aria-label="${esc("预览图片 " + title)}">加载缩略图…</button>`;
+  }
+
+  const actions = [];
+  if (att.is_image) {
+    actions.push(`<button type="button" class="btn tiny ghost" data-action="preview" data-att-idx="${esc(idx)}">预览</button>`);
+  }
+  actions.push(`<button type="button" class="btn tiny ghost" data-action="download" data-att-idx="${esc(idx)}">下载</button>`);
+  html += `<div class="att-actions">${actions.join("")}</div>`;
+  return `<div class="att">${html}</div>`;
 }
 
-function buildMessageElement(record) {
-  const msg = document.createElement("article");
-  const direction = String(record.direction || "").toLowerCase();
-  msg.className = "msg" + (direction ? ` direction-${direction}` : "");
-  msg.dataset.ref = String(record.ref);
+function summarizeJson(value, limit = 240) {
+  let text = "";
+  try {
+    text = JSON.stringify(value);
+  } catch (err) {
+    text = String(value);
+  }
+  if (!text) return "";
+  return text.length > limit ? text.slice(0, limit - 1) + "…" : text;
+}
 
-  const head = document.createElement("div");
-  head.className = "msg-head";
+function buildMessageHtml(record) {
+  const direction = String(record.direction || "").toLowerCase();
+  const directionLabel = direction === "out" ? "出站" : (direction === "in" ? "入站" : (direction || "方向未知"));
+  const badgeClass = direction === "out" ? "accent" : (direction === "in" ? "ok" : "");
   const sender = record.sender_name || record.sender_id || "未知发送者";
-  head.innerHTML = `
-    <span class="msg-time">${esc(fmtTime(record.at))}</span>
-    <span class="msg-sender">${esc(sender)}</span>
-    <span class="badge ${direction === "out" ? "accent" : direction === "in" ? "ok" : ""}">${direction === "out" ? "出站" : (direction === "in" ? "入站" : esc(direction || "方向未知"))}</span>
-    ${record.at_bot ? '<span class="badge warn">@机器人</span>' : ""}
-    ${record.message_id ? `<span class="msg-id" title="message_id">${esc(record.message_id)}</span>` : ""}`;
-  msg.appendChild(head);
+  const parts = [];
+  parts.push(`
+    <div class="msg-head">
+      <span class="msg-time">${esc(fmtTime(record.at))}</span>
+      <span class="msg-sender">${esc(sender)}</span>
+      <span class="badge ${badgeClass}">${esc(directionLabel)}</span>
+      ${record.at_bot ? '<span class="badge warn">@机器人</span>' : ""}
+      ${record.message_id ? `<span class="msg-id" title="message_id">${esc(record.message_id)}</span>` : ""}
+    </div>`);
 
   if (Array.isArray(record.types) && record.types.length) {
-    const types = document.createElement("div");
-    types.className = "msg-types";
-    types.innerHTML = record.types
-      .map((item) => `<span class="badge">${esc(item)}</span>`)
-      .join("");
-    msg.appendChild(types);
+    parts.push(`<div class="msg-types">${record.types.map((item) => `<span class="badge">${esc(item)}</span>`).join("")}</div>`);
   }
 
-  const text = document.createElement("div");
-  text.className = "msg-text";
-  text.textContent = record.text || "（无文本）";
-  msg.appendChild(text);
+  parts.push(`<div class="msg-text">${esc(record.text || "（无文本）")}</div>`);
 
-  const event = record.extra && record.extra.golem_event;
-  if (event && typeof event === "object") {
-    const parts = [];
-    if (event.kind) parts.push("kind=" + event.kind);
-    if (event.text) parts.push(event.text);
-    if (event.recalled_text) parts.push("原文：" + event.recalled_text);
-    if (event.operator_name) parts.push("操作者：" + event.operator_name);
-    if (event.author_name) parts.push("作者：" + event.author_name);
-    if (parts.length) {
-      const extra = document.createElement("div");
-      extra.className = "msg-extra";
-      extra.textContent = "事件记录：" + parts.join(" · ");
-      msg.appendChild(extra);
-    }
+  const eventLines = [];
+  const archiveEvent = record.archive_event;
+  if (archiveEvent && typeof archiveEvent === "object") {
+    const pieces = [];
+    if (archiveEvent.kind) pieces.push("kind=" + archiveEvent.kind);
+    if (archiveEvent.text) pieces.push(archiveEvent.text);
+    if (archiveEvent.target_message_id) pieces.push("目标消息：" + archiveEvent.target_message_id);
+    if (archiveEvent.operator_name) pieces.push("操作者：" + archiveEvent.operator_name);
+    if (archiveEvent.author_name) pieces.push("作者：" + archiveEvent.author_name);
+    eventLines.push(["事件", pieces.length ? pieces.join(" · ") : summarizeJson(archiveEvent)]);
+  }
+  if (record.extra && typeof record.extra === "object" && Object.keys(record.extra).length) {
+    // 旧数据的 extra 按普通 JSON 兜底展示，不做任何平台专属字段分支。
+    eventLines.push(["附加信息", summarizeJson(record.extra)]);
+  }
+  const rawEvent = record.raw_event;
+  if (
+    rawEvent && typeof rawEvent === "object" && !archiveEvent &&
+    (!record.text || String(record.text).startsWith("[事件"))
+  ) {
+    eventLines.push(["原始事件", summarizeJson(rawEvent)]);
+  }
+  for (const [label, content] of eventLines) {
+    parts.push(`<div class="msg-extra">${esc(label + "：" + content)}</div>`);
   }
 
   if (Array.isArray(record.attachments) && record.attachments.length) {
-    const wrap = document.createElement("div");
-    wrap.className = "attachments";
-    for (const att of record.attachments) {
-      wrap.appendChild(buildAttachmentCard(record, att));
-    }
-    msg.appendChild(wrap);
+    parts.push(`<div class="attachments">${record.attachments.map((att) => buildAttachmentHtml(record, att)).join("")}</div>`);
   }
-  return msg;
+  return `<article class="msg${direction ? ` direction-${esc(direction)}` : ""}" data-ref="${esc(record.ref)}">${parts.join("")}</article>`;
 }
 
 function renderMessages() {
-  els.messageList.innerHTML = "";
+  if (thumbObserver) thumbObserver.disconnect();
   if (!state.records.length) {
+    state.recordByRef = new Map();
     const empty = document.createElement("p");
     empty.className = "empty";
     if (state.q) {
@@ -790,16 +1153,20 @@ function renderMessages() {
     } else {
       empty.textContent = "这个会话在这一天没有归档消息。";
     }
+    els.messageList.innerHTML = "";
     els.messageList.appendChild(empty);
     return;
   }
-  for (const record of state.records) {
-    els.messageList.appendChild(buildMessageElement(record));
-  }
+  state.recordByRef = new Map(state.records.map((record) => [String(record.ref), record]));
+  els.messageList.innerHTML = state.records.map(buildMessageHtml).join("");
+  setupMessageThumbs();
   if (state.focusRequest) {
-    const ref = String(state.focusRequest.ref);
+    const rawRef = String(state.focusRequest.ref);
     state.focusRequest = null;
-    const target = els.messageList.querySelector(`.msg[data-ref="${ref}"]`);
+    const safeRef = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+      ? CSS.escape(rawRef)
+      : rawRef.replace(/["\\]/g, "\\$&");
+    const target = els.messageList.querySelector(`.msg[data-ref="${safeRef}"]`);
     if (target) {
       target.classList.add("focus");
       target.scrollIntoView({ block: "center", behavior: "smooth" });
@@ -813,36 +1180,33 @@ function renderPager() {
     els.pager.innerHTML = "";
     return;
   }
-  const start = state.total ? state.offset + 1 : 0;
+  const start = state.offset + 1;
   const end = Math.min(state.offset + state.records.length, state.total);
   els.pager.innerHTML = `
     <span class="muted">${start}-${end} / ${state.total}</span>
     <span class="pager-actions">
       <label class="inline-field">每页
-        <select id="pageSizeSelect">
+        <select id="pageSizeSelect" aria-label="每页条数">
           ${[20, 50, 100, 200].map((value) => `<option value="${value}" ${value === state.limit ? "selected" : ""}>${value}</option>`).join("")}
         </select>
       </label>
-      <button class="btn ghost" id="prevPage" type="button" ${state.offset <= 0 ? "disabled" : ""}>上一页</button>
-      <button class="btn ghost" id="nextPage" type="button" ${end >= state.total ? "disabled" : ""}>下一页</button>
+      <button class="btn ghost" id="prevPage" type="button">上一页</button>
+      <button class="btn ghost" id="nextPage" type="button">下一页</button>
     </span>`;
-  document.getElementById("prevPage").addEventListener("click", () => changePage(-1));
-  document.getElementById("nextPage").addEventListener("click", () => changePage(1));
-  document.getElementById("pageSizeSelect").addEventListener("change", (event) => {
-    state.limit = Number(event.target.value) || 50;
-    state.offset = 0;
-    loadMessages().catch(() => {});
-  });
+  syncPagerDisabled();
 }
 
 function changePage(direction) {
+  if (state.loadingMessages) return;
   state.offset = Math.max(0, state.offset + direction * state.limit);
+  syncPagerDisabled();
   loadMessages().catch(() => {});
 }
 
 // ---------- 附件预览 ----------
 
 async function previewAttachment(record, att) {
+  const token = ++state.previewToken;
   const loading = document.createElement("p");
   loading.className = "empty loading";
   loading.textContent = "正在读取图片…";
@@ -860,11 +1224,12 @@ async function previewAttachment(record, att) {
       inline: "1",
       thumb: "0",
     });
-    if (els.modal.hidden) return;
+    if (els.modal.hidden || token !== state.previewToken) return;
     els.modalBody.innerHTML = "";
     if (data.inline && data.inline.base64) {
       const img = document.createElement("img");
       img.alt = att.display_name || "图片预览";
+      img.decoding = "async";
       img.src = `data:${data.inline.mime};base64,${data.inline.base64}`;
       els.modalBody.appendChild(img);
       const info = document.createElement("div");
@@ -893,7 +1258,7 @@ async function previewAttachment(record, att) {
       { label: "关闭", cls: "ghost", onClick: closeModal },
     ]);
   } catch (error) {
-    if (els.modal.hidden) return;
+    if (els.modal.hidden || token !== state.previewToken) return;
     renderError(els.modalBody, "读取附件失败：" + error.message, () => previewAttachment(record, att));
   }
 }
@@ -946,7 +1311,7 @@ function renderFindResults() {
   summary.className = "find-summary";
   const scan = info.scan || {};
   summary.innerHTML = `
-    <span>命中 <strong>${info.hit_count}</strong> 条 message_id“${esc(info.query)}”</span>
+    <span>命中 <strong>${esc(info.hit_count)}</strong> 条 message_id“${esc(info.query)}”</span>
     <span>扫描 ${esc(scan.scopes ?? 0)} 个会话 / ${esc(scan.days ?? 0)} 天 / ${esc(scan.records ?? 0)} 条 / ${esc(humanSize(scan.bytes))}，耗时 ${esc(scan.elapsed_ms ?? 0)} ms</span>
     ${info.truncated ? `<span class="badge warn">已截断（${esc(info.truncated_reason || "预算")}）</span>` : ""}`;
   els.findResults.appendChild(summary);
@@ -960,10 +1325,11 @@ function renderFindResults() {
     els.findResults.appendChild(empty);
     return;
   }
-  for (const hit of info.hits) {
+  info.hits.forEach((hit, hitIndex) => {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "find-hit";
+    button.dataset.hitIndex = String(hitIndex);
     const record = hit.record || {};
     button.innerHTML = `
       <span class="find-hit-head">
@@ -974,11 +1340,8 @@ function renderFindResults() {
         <span class="muted">${esc(record.sender_name || record.sender_id || "")} · ${esc(fmtTime(record.at))}</span>
       </span>
       <span class="find-hit-text">${esc(truncateText(record.text || "（无文本）"))}</span>`;
-    button.addEventListener("click", () => {
-      locateHit(hit).catch((error) => toast("定位失败：" + error.message));
-    });
     els.findResults.appendChild(button);
-  }
+  });
 }
 
 async function runFind() {
@@ -987,7 +1350,9 @@ async function runFind() {
     toast("请输入 message_id 或其中的一段");
     return;
   }
+  const token = ++state.findToken;
   state.findLoading = true;
+  els.findBtn.disabled = true;
   els.findResults.hidden = false;
   els.findResults.innerHTML = '<p class="empty loading">正在查找 message_id…</p>';
   try {
@@ -997,32 +1362,29 @@ async function runFind() {
       scope: els.findScope.value || "all",
       limit: "50",
     });
+    if (token !== state.findToken) return;
     state.findInfo = data;
     renderFindResults();
   } catch (error) {
+    if (token !== state.findToken) return;
     state.findInfo = null;
     els.findResults.hidden = false;
     renderError(els.findResults, "查找失败：" + error.message, () => runFind());
   } finally {
-    state.findLoading = false;
+    if (token === state.findToken) {
+      state.findLoading = false;
+      els.findBtn.disabled = false;
+    }
   }
 }
 
 async function locateHit(hit) {
   clearFilterState(true);
   state.offset = 0;
-  const scopeChanged = state.selectedScope !== hit.scope;
   state.selectedScope = hit.scope;
-  if (scopeChanged) {
-    state.selectedDay = "";
-    state.selectedDay = hit.day;
-    renderSessions();
-    await loadDays(hit.scope, hit.day, hit.ref);
-  } else {
-    state.selectedDay = hit.day;
-    renderSessions();
-    await loadDays(hit.scope, hit.day, hit.ref);
-  }
+  state.selectedDay = hit.day;
+  updateActiveSession();
+  await loadDays(hit.scope, hit.day, hit.ref);
 }
 
 // ---------- 导出（仅管理员） ----------
@@ -1090,23 +1452,98 @@ function openExportModal() {
 
 // ---------- 事件绑定 ----------
 
-function bindEvents() {
-  els.refreshBtn.addEventListener("click", async () => {
-    await loadOverview();
+async function refreshGroupNames() {
+  const button = els.refreshNamesBtn;
+  if (button.dataset.busy === "1") return;
+  const original = button.textContent;
+  button.dataset.busy = "1";
+  button.disabled = true;
+  button.textContent = "刷新中…";
+  try {
+    clearGetCache();
+    clearThumbCache();
+    const data = await apiPost("refresh_names", {});
+    const updated = Number(data.updated || 0);
+    const scanned = Number(data.scanned || 0);
+    const skipped = Number(data.skipped || 0);
+    toast(`刷新群名完成：扫描 ${scanned}，更新 ${updated}，未取到 ${skipped}`);
     await loadSessions(state.selectedScope);
+  } catch (error) {
+    toast("刷新群名失败：" + error.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = original;
+    delete button.dataset.busy;
+  }
+}
+
+async function backfillRemoteMedia() {
+  const button = els.backfillRemoteBtn;
+  if (button.dataset.busy === "1") return;
+  const original = button.textContent;
+  button.dataset.busy = "1";
+  button.disabled = true;
+  button.textContent = "回填中…";
+  try {
+    clearGetCache();
+    clearThumbCache();
+    const data = await apiPost("backfill_remote", {});
+    const candidates = Number(data.candidates || 0);
+    const archived = Number(data.archived || 0);
+    const failed = Number(data.failed || 0);
+    const skipped = Number(data.skipped || 0);
+    toast(`远端媒体回填完成：候选 ${candidates}，入库 ${archived}，失败 ${failed}，跳过 ${skipped}`);
+    await Promise.all([loadOverview(), loadSessions(state.selectedScope)]);
+  } catch (error) {
+    toast("回填远端媒体失败：" + error.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = original;
+    delete button.dataset.busy;
+  }
+}
+
+function moveDay(step) {
+  const index = state.days.findIndex((row) => row.day === state.selectedDay);
+  const nextIndex = index + step;
+  if (index < 0 || nextIndex < 0 || nextIndex >= state.days.length) return;
+  selectDay(state.days[nextIndex].day);
+}
+
+function bindEvents() {
+  els.refreshNamesBtn.addEventListener("click", refreshGroupNames);
+  els.backfillRemoteBtn.addEventListener("click", backfillRemoteMedia);
+  els.refreshBtn.addEventListener("click", async () => {
+    const button = els.refreshBtn;
+    if (button.dataset.busy === "1") return;
+    const original = button.textContent;
+    button.dataset.busy = "1";
+    button.disabled = true;
+    button.textContent = "刷新中…";
+    clearGetCache();
+    clearThumbCache();
+    try {
+      const results = await Promise.all([loadOverview(), loadSessions(state.selectedScope)]);
+      if (results.every(Boolean)) toast("已刷新");
+    } finally {
+      button.disabled = false;
+      button.textContent = original;
+      delete button.dataset.busy;
+    }
+  });
+
+  els.sessionList.addEventListener("click", (event) => {
+    const target = isElement(event.target) ? event.target.closest(".session-row") : null;
+    if (!target) return;
+    const scope = target.dataset.scope;
+    if (scope && scope !== state.selectedScope) selectSession(scope);
   });
 
   els.daySelect.addEventListener("change", () => selectDay(els.daySelect.value));
 
-  els.prevDayBtn.addEventListener("click", () => {
-    const index = state.days.findIndex((row) => row.day === state.selectedDay);
-    if (index >= 0 && index < state.days.length - 1) selectDay(state.days[index + 1].day);
-  });
-
-  els.nextDayBtn.addEventListener("click", () => {
-    const index = state.days.findIndex((row) => row.day === state.selectedDay);
-    if (index > 0) selectDay(state.days[index - 1].day);
-  });
+  // 前一天 = 更早的日期（列表按新→旧），后一天 = 更新的日期。
+  els.prevDayBtn.addEventListener("click", () => moveDay(1));
+  els.nextDayBtn.addEventListener("click", () => moveDay(-1));
 
   els.exportBtn.addEventListener("click", openExportModal);
 
@@ -1119,6 +1556,47 @@ function bindEvents() {
   els.findBtn.addEventListener("click", () => { runFind(); });
   els.findInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter") runFind();
+  });
+  els.findResults.addEventListener("click", (event) => {
+    const target = isElement(event.target) ? event.target.closest(".find-hit") : null;
+    if (!target) return;
+    const index = Number(target.dataset.hitIndex);
+    const hit = state.findInfo && Array.isArray(state.findInfo.hits)
+      ? state.findInfo.hits[index]
+      : null;
+    if (!hit) return;
+    locateHit(hit).catch((error) => toast("定位失败：" + error.message));
+  });
+
+  els.messageList.addEventListener("click", (event) => {
+    const target = isElement(event.target) ? event.target.closest("[data-action]") : null;
+    if (!target) return;
+    const msg = target.closest(".msg");
+    if (!msg) return;
+    const record = state.recordByRef.get(String(msg.dataset.ref));
+    if (!record) return;
+    const idx = Number(target.dataset.attIdx);
+    const att = (record.attachments || []).find((item) => Number(item.index) === idx);
+    if (!att) return;
+    const action = target.dataset.action;
+    if (action === "preview") {
+      previewAttachment(record, att);
+    } else if (action === "download") {
+      downloadAttachment(record, att).catch((error) => toast("下载失败：" + error.message));
+    }
+  });
+
+  els.pager.addEventListener("click", (event) => {
+    const target = isElement(event.target) ? event.target.closest("button") : null;
+    if (!target || target.disabled) return;
+    if (target.id === "prevPage") changePage(-1);
+    else if (target.id === "nextPage") changePage(1);
+  });
+  els.pager.addEventListener("change", (event) => {
+    if (!event.target || event.target.id !== "pageSizeSelect") return;
+    state.limit = Number(event.target.value) || 50;
+    state.offset = 0;
+    loadMessages().catch(() => {});
   });
 }
 

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any, Iterable
@@ -104,11 +105,11 @@ def _sanitize(
     return result
 
 
-def _endpoint(
+async def _endpoint(
     store: Any, scope: str, by_name: dict[str, str], name: str, subject_id: str
 ) -> str:
     if is_strong_key(subject_id):
-        found = store.lookup_entity(scope, [subject_id])
+        found = await asyncio.to_thread(store.lookup_entity, scope, [subject_id])
         if found:
             return found
     return by_name.get((name or "").strip().lower(), "")
@@ -126,7 +127,7 @@ async def run_relations(
 ) -> int:
     """写入当天的关系边，返回新增边数。"""
     log = logger or logging.getLogger("memory_person.relations")
-    archives = store.archives(scope)
+    archives = await asyncio.to_thread(store.archives, scope)
     if len(archives) < 2 or not records:
         return 0
 
@@ -177,10 +178,10 @@ async def run_relations(
             continue
         edges: dict[str, list[Relation]] = {}
         for relation in _sanitize(payload, offered):
-            source = _endpoint(
+            source = await _endpoint(
                 store, scope, by_name, relation["from"], relation["from_id"]
             )
-            target = _endpoint(
+            target = await _endpoint(
                 store, scope, by_name, relation["to"], relation["to_id"]
             )
             if not source or not target or source == target:
@@ -198,14 +199,14 @@ async def run_relations(
             )
         for entry_id, relations in edges.items():
             relations = relations[:RELATION_MAX_EDGES]
-            current = store.open(scope, entry_id)
+            current = await asyncio.to_thread(store.open, scope, entry_id)
             if current is None or current.merged_into or current.archived:
                 continue
             merged = merge_relations(current.relations, relations)
             if len(merged) == len(current.relations):
                 continue
             try:
-                store.set_relations(scope, entry_id, merged)
+                await asyncio.to_thread(store.set_relations, scope, entry_id, merged)
             except Exception as exc:  # noqa: BLE001
                 log.warning(
                     "memory relation store failed scope=%s id=%s error=%s",

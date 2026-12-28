@@ -9,6 +9,19 @@
     "description": "记忆库根目录（store root）。留空使用插件数据目录下的 memory/；相对路径相对于插件数据目录",
     "default": ""
   },
+  "scope_mode": {
+    "type": "string",
+    "description": "会话 scope 生成方式：canonical = 与当前 UMO 解耦的稳定逻辑键（platform:group:<群号> / platform:private:<用户ID>，推荐；旧 UMO 数据自动兼容并幂等迁移）；umo = 沿用旧的 unified_msg_origin",
+    "default": "canonical",
+    "options": [
+      "canonical",
+      "umo"
+    ],
+    "labels": [
+      "稳定逻辑键（推荐，兼容 unique_session 切换）",
+      "沿用 unified_msg_origin（旧行为）"
+    ]
+  },
   "scope_map": {
     "type": "dict",
     "description": "旧会话 ID → AstrBot unified_msg_origin 的映射（导入时使用）",
@@ -81,7 +94,7 @@
   },
   "allowed_scopes": {
     "type": "list",
-    "description": "允许查询的 scope 白名单（unified_msg_origin）；留空表示所有已导入 scope",
+    "description": "允许查询的 scope 白名单（unified_msg_origin 或稳定逻辑键 platform:group:<群号> / platform:private:<用户ID>）；按逻辑会话等价匹配，留空表示所有已导入 scope",
     "default": []
   },
   "capture_enabled": {
@@ -191,7 +204,7 @@
   },
   "scope_enabled": {
     "type": "dict",
-    "description": "每个会话的摘要开关 {scope: true/false}；已导入的会话首次升级自动启用，legacy: scope 永远只读",
+    "description": "每个会话的摘要开关 {scope: true/false}；scope 可写 UMO 或稳定逻辑键（会按逻辑会话归一并兼容旧键）；已导入的会话首次升级自动启用，legacy: scope 永远只读",
     "default": {}
   },
   "state_file": {
