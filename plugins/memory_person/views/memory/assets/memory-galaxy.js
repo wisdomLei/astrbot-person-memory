@@ -156,6 +156,7 @@
         }
       );
       scopePending.set(key, tracked);
+      return tracked;
     }
     return pending;
   }
@@ -298,8 +299,9 @@
       showToast("正在加载完整图谱，查找人物档案…");
       const loaded = await loadFullGraph({ auto: true });
       if (!loaded || !scope) return;
+      const token = scopeToken;
       await new Promise((resolve) => setTimeout(resolve, 300));
-      if (!scope) return;
+      if (!scope || token !== scopeToken) return;
       target = findParticipantArchive(raw);
     }
     if (!target) {
@@ -412,6 +414,7 @@
   let scopeLoading = null;
 
   let graph = null;
+  let cameraFlight = null;
   let scope = null;
   let nodeById = new Map();
   let edgeById = new Map();
@@ -485,6 +488,503 @@
   const drawer = $("drawer");
   const drawerHead = $("drawerHead");
   const drawerScroll = $("drawerScroll");
+  // Both renderers use the same world positions, projected curves and pick bounds.
+  // Only the current page is drawn. The archive list always contains every loaded mention.
+  let orbit = null;
+  let galaxyReturn = null;
+  let orbitOrigin = null;
+  let foldedForTools = false;
+  const TAU = 2 * Math.PI;
+
+  function linkedNodes(n, layer) {
+    return Array.from(hopAdj.get(n.id) || [], id => nodeById.get(id))
+      .filter(x => x && x.layer === layer);
+  }
+
+  function memoriesOf(n) {
+    return linkedNodes(n, 3).sort((a, b) => (b.__timeMs || 0) - (a.__timeMs || 0)
+      || a.id.localeCompare(b.id));
+  }
+
+  function sceneBounds() {
+    const w = window.innerWidth, h = window.innerHeight;
+    const narrow = w <= 760;
+    const open = drawer.classList.contains("open");
+    const top = $("chrome").getBoundingClientRect().bottom + 6;
+    const right = w - (open && !narrow ? drawer.offsetWidth + 26 : 0);
+    const bottom = h - (open && narrow ? drawer.offsetHeight + 12 : orbit && !narrow ? 54 : 0)
+      - (state.view === "timeline" ? timelinePanel.offsetHeight + 24 : 0);
+    return { w, h, narrow, compact: narrow || bottom - top < 370, top, right, bottom, x: right / 2, y: (top + bottom) / 2 };
+  }
+
+  function collapseSheet(collapsed) {
+    if (!collapsed && innerWidth <= 760 && !state.toolsCollapsed) {
+      foldedForTools = false;
+      setToolsCollapsed(true);
+    }
+    drawer.classList.toggle("folded", collapsed);
+    $("sheetToggle").setAttribute("aria-expanded", String(!collapsed));
+    $("sheetToggle").textContent = collapsed ? "展开详情" : "收起详情";
+    refreshScene();
+  }
+
+  // ForceGraph's internal tweens keep moving the camera even after a second
+  // cameraPosition call. Keep one interruptible flight in our render loop.
+  function moveCamera3D(position, target, duration, up) {
+    const camera = graph.camera(), controls = graph.controls();
+    const damping = controls.dynamicDampingFactor;
+    if (damping != null) {
+      // Consume residual trackball inertia before restoring a saved pose.
+      controls.dynamicDampingFactor = 1;
+      controls.update();
+      controls.dynamicDampingFactor = damping;
+    }
+    cameraFlight = { from: camera.position.clone(), fromTarget: controls.target.clone(),
+      position, target, start: performance.now(), duration };
+    if (up) camera.up.copy(up);
+    updateCamera3D(cameraFlight.start);
+  }
+
+  function updateCamera3D(now) {
+    const f = cameraFlight;
+    if (!f) return;
+    const t = f.duration && !reducedMotion ? clamp((now-f.start)/f.duration, 0, 1) : 1;
+    const ease = 1 - (1-t) ** 3;
+    const camera = graph.camera(), controls = graph.controls();
+    camera.position.lerpVectors(f.from, f.position, ease);
+    controls.target.lerpVectors(f.fromTarget, f.target, ease);
+    camera.lookAt(controls.target);
+    camera.updateMatrixWorld();
+    if (t === 1) cameraFlight = null;
+  }
+
+  function rememberGalaxy() {
+    const cam = is2DMode() ? { ...twoD.cam } : graph.camera().position.clone();
+    const target = !is2DMode() && graph.controls().target.clone();
+    const positions = new Map(scope.nodes.map(n => [n.id, is2DMode()
+      ? [n.__2x, n.__2y] : [n.x, n.y, n.z]]));
+    galaxyReturn = { cam, target, up: !is2DMode() && graph.camera().up.clone(), positions, mode: state.mode, layout: state.layoutMode };
+  }
+
+  function restoreGalaxy(saved) {
+    if (!saved || saved.mode !== state.mode || saved.layout !== state.layoutMode) return;
+    for (const n of scope.nodes) {
+      const p = saved.positions.get(n.id);
+      if (!p) continue;
+      if (is2DMode()) [n.__2x, n.__2y] = p;
+      else [n.x, n.y, n.z] = p;
+    }
+    if (is2DMode()) {
+      twoD.simActive = false;
+      animate2DCamera(saved.cam.x, saved.cam.y, saved.cam.scale);
+    } else moveCamera3D(saved.cam, saved.target, 0, saved.up);
+  }
+
+  function hideOrbit() {
+    orbit = null;
+    orbitOrigin = null;
+    $("orbitCanvas").hidden = $("sceneTools").hidden = true;
+    $("stage").classList.remove("has-orbit");
+  }
+
+  function orbitPoint(ring, theta) {
+    const u = ring.a * Math.cos(theta), v = ring.b * Math.sin(theta);
+    return { x: u * 0.91 + v * 0.415, y: u * 0.415 - v * 0.91,
+      z: is2DMode() ? 0 : v * 0.65 };
+  }
+
+  function layoutOrbit() {
+    const o = orbit;
+    const b = o.bounds = sceneBounds();
+    const r = Math.max(50, Math.min(b.right * 0.416, (b.bottom - b.top) * 0.61, 550));
+    o.items = [{ node: o.star, p: { x: 0, y: 0, z: 0 } }];
+    o.rings = [];
+    const place = (nodes, a, ratio, baseAngle, perPage) => {
+      const ring = { a, b: a * ratio, path: [] };
+      for (let j = 0; j <= 180; ++j) ring.path.push(orbitPoint(ring, j * TAU / 180));
+      o.rings.push(ring);
+      // A ring that fits stays in place while the other one pages.
+      const cut = page => Math.floor(page * nodes.length / o.pages);
+      const visible = nodes.length <= perPage ? nodes : nodes.slice(cut(o.page), cut(o.page + 1));
+      visible.forEach((node, i) => {
+        const angle = baseAngle + TAU * i / visible.length;
+        o.items.push({ node, ring, angle, p: orbitPoint(ring, angle) });
+      });
+    };
+    const points = o.points.filter(n => !isBaseBlocked(n) || n.id === state.selectedId);
+    const planets = o.planets.filter(n => !isBaseBlocked(n));
+    const pointLimit = clamp(Math.floor(r / 15), 8, 32);
+    const planetLimit = clamp(Math.floor(r / 23), 6, 18);
+    const pages = Math.max(1, Math.ceil(points.length / pointLimit), Math.ceil(planets.length / planetLimit));
+    const selected = points.findIndex(n => n.id === state.selectedId);
+    o.page = selected >= 0 && points.length > pointLimit
+      ? Math.ceil((selected + 1) * pages / points.length) - 1 : Math.min(o.page || 0, pages - 1);
+    o.pages = pages;
+    place(points, r * 0.585, b.narrow ? 0.81 : 0.59, -1.29, pointLimit);
+    place(planets, r, b.narrow ? 0.94 : 0.61, -1.98, planetLimit);
+    for (const {node, p} of o.items) {
+      if (is2DMode()) { node.__2x = p.x; node.__2y = -p.y; }
+      else fixNode(node, p.x, p.y, p.z);
+    }
+    $("sceneCount").textContent = points.length + " 记忆 · " + planets.length + " 关联";
+    $("orbitPage").hidden = pages === 1;
+    $("orbitPage").textContent = (o.page + 1) + " / " + pages + "　›";
+    o.dirty = true;
+  }
+
+  function refreshScene() {
+    if (orbit) { layoutOrbit(); schedule2DRender(); }
+    else if (state.view === "timeline" && scope) frameTimeline();
+  }
+
+  function centerOrbit() {
+    if (is2DMode()) {
+      twoD.simActive = false;
+      animate2DCamera(0, 0, 1);
+    } else {
+      const z = window.innerHeight / (2 * Math.tan(graph.camera().fov * Math.PI / 360));
+      moveCamera3D({x: 0, y: 0, z}, {x: 0, y: 0, z: 0}, 0, {x:0, y:1, z:0});
+    }
+  }
+
+  function showOrbit(star, hop) {
+    lastPointer = null;
+    hidePickTip();
+    const same = orbit && orbit.star.id === star.id;
+    const planets = Array.from(hop.keys(), id => nodeById.get(id))
+      .filter(n => n && n.layer === 2 && n !== star)
+      .sort((a,b) => a.__hop - b.__hop || (b.importance || 0) - (a.importance || 0) || a.id.localeCompare(b.id));
+    orbit = { star, planets, points: memoriesOf(star), hits: [], start: performance.now(),
+      page: same ? orbit.page : 0, scroll: same ? orbit.scroll : null, origin: orbitOrigin, intro: !same && !reducedMotion };
+    orbitOrigin = null;
+    state.subgraphCenter = star.id;
+    drawer.classList.add("open");
+    $("stage").classList.add("has-orbit");
+    $("orbitCanvas").hidden = $("sceneTools").hidden = false;
+    resetLabelPool();
+    layoutOrbit();
+    if (!is2DMode()) {
+      graph.d3Force("galaxy", null);
+      graph.cooldownTicks(0);
+      entranceDone = true;
+      state.entranceActive = false;
+    }
+    centerOrbit();
+    renderDetail(nodeById.get(state.selectedId));
+    applyVisuals();
+    updateFocusGuide();
+    renderLegend();
+    updateBreadcrumb();
+    wakeLoop();
+  }
+
+  function selectSatellite(n) {
+    lastPointer = null;
+    hidePickTip();
+    if (n.layer === 3 && state.selectedId === orbit.star.id) {
+      orbit.scroll = [drawerScroll.scrollTop, drawerScroll.querySelector(".point-list")?.scrollTop || 0];
+    }
+    state.selectedId = n.id;
+    orbit.flash = n.layer === 3 && !reducedMotion ? performance.now() : null;
+    collapseSheet(false);
+    renderDetail(n);
+    if (n === orbit.star && orbit.scroll) {
+      drawerScroll.scrollTop = orbit.scroll[0];
+      const list = drawerScroll.querySelector(".point-list");
+      if (list) list.scrollTop = orbit.scroll[1];
+    }
+    updateBreadcrumb();
+    wakeLoop();
+  }
+
+  function orbitBodyRadius(h) {
+    // Include the outline of the rotated diamond and the rings of planets.
+    if (h.node.layer === 3) return h.r * 2;
+    if (h.node !== orbit.star && (h.node.type === "person" || h.node.type === "place")) return h.r * 1.8;
+    return h.r;
+  }
+
+  function pickOrbit(cx, cy) {
+    let nearest = null, text = null;
+    for (const h of orbit.hits) {
+      const dist = Math.hypot(cx - h.x, cy - h.y);
+      const radius = orbitBodyRadius(h);
+      if (dist <= Math.max(radius, h.r + 6, orbit.bounds.narrow ? 18 : 11) && (!nearest || dist < nearest.dist)) {
+        nearest = { kind: "node", node: h.node, dist, radius };
+      }
+      const box = h.label;
+      if (box && cx >= box.x && cx <= box.right && cy >= box.y && cy <= box.bottom) {
+        text = { kind: "node", node: h.node, dist };
+      }
+    }
+    // Bodies win over text. Only the extra touch padding yields to a label.
+    if (nearest && nearest.dist <= nearest.radius) return [nearest];
+    return text ? [text] : nearest ? [nearest] : [];
+  }
+
+  function glow(ctx, x, y, r, color) {
+    const gradient = ctx.createRadialGradient(x, y, 0, x, y, r);
+    gradient.addColorStop(0, color + "bb");
+    gradient.addColorStop(0.35, color + "4a");
+    gradient.addColorStop(1, color + "00");
+    ctx.fillStyle = gradient;
+    ctx.fillRect(x - r, y - r, r * 2, r * 2);
+  }
+
+  function drawSun(ctx, r) {
+    glow(ctx, 0, 0, r * 4.6, "#ff9b39");
+    ctx.strokeStyle = "#ffda8e9e";
+    ctx.lineWidth = 0.8;
+    for (const k of [1.32, 1.9, 2.04]) {
+      ctx.beginPath(); ctx.arc(0, 0, r * k, 0, TAU); ctx.stroke();
+    }
+    ctx.save();
+    ctx.beginPath();
+    for (let i = 0; i < 120; ++i) {
+      ctx.rotate(TAU / 120);
+      ctx.moveTo(1.38 * r, 0); ctx.lineTo((i % 5 ? 1.55 : 1.8) * r, 0);
+    }
+    ctx.stroke();
+    ctx.fillStyle = "#fff4c9";
+    ctx.shadowColor = "#ffc46d"; ctx.shadowBlur = r * 0.55;
+    for (let i = 0; i < 8; ++i) {
+      ctx.beginPath(); ctx.moveTo(0, -0.31 * r);
+      ctx.lineTo(r * (i % 2 ? 1.9 : i % 4 ? 2.65 : 4.4), 0);
+      ctx.lineTo(0, 0.31 * r); ctx.fill(); ctx.rotate(TAU / 8);
+    }
+    const g = ctx.createRadialGradient(-0.2*r, -0.24*r, 0, 0, 0, r);
+    g.addColorStop(0, "#ffffff"); g.addColorStop(0.8, "#ffe8a4"); g.addColorStop(1, "#ffb95c");
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.fill(); ctx.stroke();
+    ctx.shadowBlur = 0;
+    const grain = mulberry32(53);
+    ctx.fillStyle = "#ffc14b66";
+    for (let i = 0; i < 280; i++) {
+      const a = grain() * TAU, dist = Math.sqrt(grain()) * r;
+      ctx.fillRect(Math.cos(a) * dist, Math.sin(a) * dist, 1, 1);
+    }
+    ctx.restore();
+  }
+
+  function drawSatellite(ctx, h) {
+    const {r, node} = h;
+    const ice = node.layer === 3, violet = !ice && (node.type === "topic" || node.type === "item");
+    const color = ice ? "#46deff" : violet ? "#ad8eff" : "#67b9ff";
+    const active = node.id === state.selectedId || node.id === state.hoverId;
+    glow(ctx, 0, 0, r * (active ? 6 : 3.8), color);
+    ctx.lineWidth = active ? 1.8 : 0.8;
+    ctx.strokeStyle = active ? "#ffffff" : "#addfffcc";
+    if (ice) {
+      ctx.rotate(Math.PI / 4);
+      ctx.fillStyle = "#efffff";
+      ctx.fillRect(-r/2, -r/2, r, r);
+      ctx.strokeRect(-r, -r, r*2, r*2);
+      ctx.globalAlpha *= active ? 1 : 0.48;
+      ctx.strokeRect(-r*1.4, -r*1.4, r*2.8, r*2.8);
+    } else {
+      const g = ctx.createRadialGradient(-r*0.5, -r*0.57, 0, 0, 0, r*1.15);
+      g.addColorStop(0, "#ffffff"); g.addColorStop(0.46, color); g.addColorStop(1, "#0e1951");
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.fill(); ctx.stroke();
+      if (node.type === "person" || node.type === "place") {
+        ctx.beginPath(); ctx.ellipse(0, 0, 1.84*r, 0.48*r, -0.36, 0, TAU); ctx.stroke();
+      }
+    }
+  }
+
+  function drawOrbitName(ctx, sun, bounds, reserve, light) {
+    const name = Array.from(String(sun.node.name || typeLabel(sun.node.type)).replace(/\s+/g, " ").trim());
+    const title = name.length > 18 ? [...name.slice(0, 17), "…"] : name;
+    const {compact, right} = bounds;
+    const {x, y, r} = sun;
+    if (x < 0 || x > right || y < bounds.top || y > bounds.bottom) return;
+    const place = (lines, size, offsets) => {
+      ctx.font = "bold " + size + "px system-ui, sans-serif";
+      const half = Math.max(...lines.map(line => ctx.measureText(line).width)) / 2 + 4;
+      if (half * 2 + 12 > right) return false;
+      const step = size * 1.22, height = lines.length * step + 2;
+      for (const [dx, dy] of offsets) {
+        const cx = clamp(x + dx, half + 6, right - half - 6);
+        const top = dy > 0 ? y + dy : y + dy - height;
+        const box = { x: cx - half, right: cx + half, y: top, bottom: top + height };
+        if (!reserve(sun, box)) continue;
+        ctx.fillStyle = light ? "#142c54" : "#fff1cb";
+        ctx.lineWidth = 4; ctx.strokeStyle = light ? "#ecf6ffca" : "#050e24ce";
+        lines.forEach((line, i) => {
+          const cy = top + 1 + (i + 0.5) * step;
+          ctx.strokeText(line, cx, cy); ctx.fillText(line, cx, cy);
+        });
+        return true;
+      }
+      return false;
+    };
+    const gap = Math.max(1.45 * r, r + 4);
+    const centered = [[0, 2.3*r], [0, -2.3*r], [0, gap], [0, -gap]];
+    if (place([title.join("")], compact ? 16 : 22, centered)) return;
+    // Wrap long names inside the projected ring. When zoomed out there may
+    // be no central space left, so also try the nearest free row above/below.
+    const offsets = [[0, gap], [0, -gap], [-r, gap], [r, gap], [-r, -gap], [r, -gap]];
+    const mid = Math.ceil(title.length / 2), size = compact ? 13 : 18;
+    const lines = [title.slice(0, mid).join(""), title.slice(mid).join("")];
+    if (title.length > 1 && place(lines, size, offsets)) return;
+    for (let dy = gap + 8; dy < (bounds.bottom - bounds.top) / 2; dy += 8) {
+      offsets.push([0, dy], [0, -dy]);
+    }
+    if (place([title.join("")], size, offsets)) return;
+    if (title.length > 1 && place(lines, size, offsets)) return;
+    if (title.length > 5) place([title.slice(0, 4).join("") + "…"], size, offsets);
+  }
+
+  function drawOrbitLabels(ctx, o, light) {
+    const {right, top, bottom, compact} = o.bounds;
+    const occupied = o.hits.map(h => {
+      const pad = Math.max(h.r + 3, orbitBodyRadius(h) + 1);
+      return { x: h.x-pad, y: h.y-pad, right: h.x+pad, bottom: h.y+pad };
+    });
+    const reserve = (h, box) => {
+      if (box.y < top + 36 || box.bottom > bottom - 34 || box.x < 6 || box.right > right - 6) return false;
+      if (occupied.some(b => box.x < b.right && box.y < b.bottom && box.right > b.x && box.bottom > b.y)) return false;
+      occupied.push(box); h.label = box;
+      return true;
+    };
+    const sun = o.hits.find(h => h.node === o.star);
+    if (!sun) return;
+    const priority = h => h.node.id === state.selectedId || h.node.id === state.hoverId ? 3 : h.node.layer === 3 ? 2 : 1;
+    const hits = o.hits.filter(h => h !== sun).sort((a,b) => priority(b) - priority(a));
+    ctx.textBaseline = "middle"; ctx.textAlign = "center"; ctx.lineJoin = "round";
+    drawOrbitName(ctx, sun, o.bounds, reserve, light);
+    for (const h of hits) {
+      const memory = h.node.layer === 3;
+      if (!state.showLabels && priority(h) < 3) continue;
+      const label = memory ? (h.node.day || fmtDay(h.node.ts) || "—").slice(-5).replace("-", ".")
+        : truncate(h.node.name || typeLabel(h.node.type), compact ? 9 : 14);
+      const size = compact ? 11 : 13;
+      ctx.font = (memory ? "bold " : "500 ") + size + "px " + (memory ? "monospace" : "system-ui, sans-serif");
+      const w = ctx.measureText(label).width + 8, hh = size * 0.72;
+      const sx = h.x < sun.x ? -1 : 1, sy = h.y < sun.y ? -1 : 1;
+      const dx = sx * (Math.max(orbitBodyRadius(h) + 2, h.r + (memory ? 6 : compact ? 9 : 19)) + w / 2);
+      const dy = sy * (Math.max(orbitBodyRadius(h) + 2, h.r + (compact ? 5 : 16)) + hh);
+      const options = [[dx, memory ? 0 : dy], [-dx, dy], [0, dy], [dx, -dy], [-dx, -dy], [0, -dy]];
+      for (const [ox,oy] of options) {
+        const x = clamp(h.x + ox, w/2+6, right-w/2-6), y = h.y + oy;
+        const box = {x:x-w/2, y:y-hh, right:x+w/2, bottom:y+hh};
+        if (Math.abs(x-h.x) > w+60 || !reserve(h, box)) continue;
+        if (!memory) {
+          const end = x + (h.x < x ? -1 : 1)*w/2;
+          ctx.strokeStyle = light ? "#335586aa" : "#a7ccff88"; ctx.lineWidth = 0.8;
+          ctx.beginPath(); ctx.moveTo(h.x, h.y + Math.sign(oy)*h.r);
+          ctx.lineTo(end + (h.x < x ? -6 : 6), y); ctx.lineTo(end, y); ctx.stroke();
+        }
+        ctx.fillStyle = light ? "#142c54" : memory ? "#bbf6ff" : "#deedff";
+        ctx.lineWidth = 4; ctx.strokeStyle = light ? "#ecf6ffca" : "#050e24ce";
+        ctx.strokeText(label, x, y); ctx.fillText(label, x, y);
+        break;
+      }
+    }
+  }
+
+  function drawOrbit(now) {
+    const o = orbit;
+    const {w,h,x,y,compact} = o.bounds;
+    const canvas = $("orbitCanvas"), ctx = canvas.getContext("2d");
+    const dpr = Math.min(2, devicePixelRatio || 1);
+    const progress = o.intro && !reducedMotion ? clamp((now - o.start) / 360, 0, 1) : 1;
+    const ease = 1 - Math.pow(1 - progress, 3);
+    const cx = x + ((o.origin?.x ?? x) - x) * (1 - ease);
+    const cy = y + ((o.origin?.y ?? y) - y) * (1 - ease);
+    const introScale = 0.36 + ease * 0.64;
+    const camera = !is2DMode() && graph.camera();
+    const signature = camera && camera.matrixWorld.elements.join(",");
+    if (!o.dirty && !o.intro && !o.flash && camera && signature === o.camera) return false;
+    o.dirty = false; o.camera = signature;
+    if (canvas.width !== Math.round(w*dpr) || canvas.height !== Math.round(h*dpr)) {
+      canvas.width = Math.round(w*dpr); canvas.height = Math.round(h*dpr);
+    }
+    ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,w,h);
+    const project = camera ? p => {
+      const q = projectToScreen(p, w, h);
+      if (!q) return null;
+      return {x: cx + (q.x-w/2)*introScale, y: cy + (q.y-h/2)*introScale};
+    } : p => ({x: cx + (p.x-twoD.cam.x)*twoD.cam.scale*introScale,
+      y: cy + (-p.y-twoD.cam.y)*twoD.cam.scale*introScale});
+    const light = effectiveTheme() === "light";
+    const sun = project(o.items[0].p);
+    ctx.globalAlpha = ease;
+    const dustRandom = mulberry32(197);
+    for (const ring of o.rings) {
+      ctx.strokeStyle = light ? "#345a91aa" : "#8fdbff9c";
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      let prev = null;
+      const projected = ring.path.map(project);
+      for (const pt of projected) {
+        if (pt) { if (prev) ctx.lineTo(pt.x, pt.y); else ctx.moveTo(pt.x, pt.y); }
+        prev = pt;
+      }
+      ctx.stroke();
+      if (!sun) continue;
+      ctx.strokeStyle = light ? "#35529160" : "#a7c9ff55";
+      ctx.beginPath();
+      ctx.fillStyle = light ? "#4c6b96a6" : "#b7dcffad";
+      projected.forEach((pt,i) => {
+        if (!pt) return;
+        const dx = pt.x - sun.x, dy = pt.y - sun.y;
+        const f = i % 6 ? 1.045 : 1.07;
+        ctx.moveTo(sun.x+dx*1.038, sun.y+dy*1.038);
+        ctx.lineTo(sun.x+dx*f, sun.y+dy*f);
+        // A deterministic dust belt gives the orbital plane depth as it tilts.
+        const size = 0.5 + dustRandom();
+        const offset = 1.12 + (dustRandom() + dustRandom() - 1) * 0.16;
+        ctx.fillRect(sun.x + dx * offset, sun.y + dy * offset, size, size);
+        if (i % 29 === 7 && !light) glow(ctx, pt.x, pt.y, 4, "#70bcff");
+      });
+      ctx.stroke();
+    }
+    o.hits = [];
+    const flash = o.flash && !reducedMotion ? clamp((now - o.flash) / 680, 0, 1) : 1;
+    for (const item of o.items) {
+      const pt = project(item.p);
+      if (!pt) continue;
+      const {node} = item;
+      const main = node === o.star;
+      const depth = camera ? -pickVector().set(item.p.x,item.p.y,item.p.z).applyMatrix4(camera.matrixWorldInverse).z : 0;
+      const zoom = camera ? (h/2) / (Math.tan(camera.fov*Math.PI/360)*depth) : twoD.cam.scale;
+      const r = (main ? (compact ? 15 : 29) : node.layer === 3 ? (compact ? 4 : 6) : (compact ? 6 : 11))
+        * clamp(Math.sqrt(zoom), 0.55, 1.7) * introScale;
+      const hit = { node, ...pt, r };
+      o.hits.push(hit);
+      node.__sx = pt.x; node.__sy = pt.y; node.__sr = r;
+      if (!main && sun) {
+        ctx.strokeStyle = light ? "#35529140" : "#a7ccff36"; ctx.lineWidth = 0.75;
+        ctx.beginPath(); ctx.moveTo(sun.x, sun.y);
+        ctx.quadraticCurveTo((pt.x+sun.x)/2+(pt.y-sun.y)*0.14,(pt.y+sun.y)/2-(pt.x-sun.x)*0.14,pt.x,pt.y); ctx.stroke();
+      }
+      if (node.id === state.selectedId && !main && flash < 1) {
+        let last = null;
+        for (let i = 0; i <= 38; i++) {
+          const q = project(orbitPoint(item.ring, item.angle - (1-flash)*TAU - (38-i)*0.032));
+          if (q && last) {
+            ctx.lineWidth = 2.3; ctx.strokeStyle = "rgba(122,236,255," + i/38 + ")";
+            ctx.beginPath(); ctx.moveTo(last.x,last.y); ctx.lineTo(q.x,q.y); ctx.stroke();
+          }
+          last = q;
+        }
+        if (last) glow(ctx, last.x, last.y, 19, "#95ffff");
+      }
+    }
+    for (const hit of [...o.hits].reverse()) {
+      ctx.save(); ctx.translate(hit.x, hit.y);
+      if (hit.node === o.star) { ctx.globalAlpha = 1; drawSun(ctx, hit.r); }
+      else drawSatellite(ctx, hit);
+      ctx.restore();
+    }
+    drawOrbitLabels(ctx, o, light);
+    ctx.globalAlpha = 1;
+    if (progress >= 1) o.intro = false;
+    if (flash >= 1) o.flash = null;
+    return !!(o.intro || o.flash);
+  }
+
   const healthPanel = $("healthPanel");
   const queueList = $("queueList");
   const timelinePanel = $("timelinePanel");
@@ -719,6 +1219,7 @@
   }
 
   function disposeMaterials() {
+    disposeStarBatches();
     const seen = new Set();
     const walk = (value) => {
       if (!value || typeof value !== "object") return;
@@ -736,6 +1237,7 @@
     MAT = {
       l2: {}, l2dim: {}, l2hi: {}, l2ghost: {},
       sp: {}, spdim: {}, sphi: {}, spghost: {},
+      timeline: spriteMat(0x66cfff, 0.88), sweep: spriteMat(0xb6ffff, 1),
       l1: {}, l1Glow: {}, ring: {},
       healthL2: {}, healthSp: {},
     };
@@ -801,6 +1303,71 @@
   function noPick(object) {
     object.raycast = () => {};
     return object;
+  }
+
+  // Keep ForceGraph's node objects for simulation, selection and labels. In
+  // large graphs draw the visible bodies in batches sharing the same material.
+  let starBatches = null;
+  function disposeStarBatches() {
+    if (!starBatches) return;
+    for (const obj of objects.values()) obj.layers.enable(0);
+    for (const b of starBatches.groups.values()) {
+      b.mesh?.dispose();
+      if (b.sprite) b.material.dispose();
+    }
+    starBatches.root.removeFromParent();
+    starBatches.plane.dispose();
+    starBatches.sphere.dispose();
+    starBatches = null;
+  }
+
+  function syncStarBatches() {
+    if (!starBatches) {
+      if (orbit || scope.nodes.length < 1200 || !THREE.InstancedMesh) return;
+      starBatches = { root: new THREE.Group(), groups: new Map(), matrix: new THREE.Matrix4(),
+        plane: new THREE.PlaneGeometry(1, 1), sphere: new THREE.SphereGeometry(1, 10, 8) };
+      graph.scene().add(starBatches.root);
+    }
+    const { root, groups, matrix, plane, sphere } = starBatches;
+    root.visible = !orbit;
+    if (orbit) return;
+    for (const b of groups.values()) b.items.length = 0;
+    for (const n of scope.nodes) {
+      if (n.layer < 2) continue;
+      const obj = objects.get(n.id);
+      if (!obj || !obj.visible) continue;
+      obj.layers.disable(0);
+      const m = obj.material;
+      let b = groups.get(m);
+      if (!b) {
+        const sprite = n.layer === 3;
+        const material = sprite ? new THREE.MeshBasicMaterial({ map: m.map, color: m.color,
+          transparent: true, opacity: m.opacity, blending: m.blending, depthWrite: false }) : m;
+        groups.set(m, b = { sprite, material, items: [] });
+      }
+      b.items.push(obj);
+    }
+    const rotation = graph.camera().quaternion;
+    for (const b of groups.values()) {
+      const count = b.items.length;
+      if (!count) { b.mesh.visible = false; continue; }
+      if (!b.mesh || b.mesh.instanceMatrix.count < count) {
+        if (b.mesh) { root.remove(b.mesh); b.mesh.dispose(); }
+        const capacity = 2 ** Math.ceil(Math.log2(count));
+        b.mesh = noPick(new THREE.InstancedMesh(b.sprite ? plane : sphere, b.material, capacity));
+        b.mesh.frustumCulled = false;
+        b.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+        root.add(b.mesh);
+      }
+      b.mesh.visible = true;
+      b.mesh.count = count;
+      for (let i = 0; i < count; ++i) {
+        const obj = b.items[i];
+        matrix.compose(obj.position, b.sprite ? rotation : obj.quaternion, obj.scale);
+        b.mesh.setMatrixAt(i, matrix);
+      }
+      b.mesh.instanceMatrix.needsUpdate = true;
+    }
   }
 
   function nodeThreeObject(n) {
@@ -873,6 +1440,10 @@
   }
   function nodeScale(n, vis) {
     const stateVis = vis || n.__vis || "normal";
+    if (state.view === "timeline") {
+      const scale = n.layer === 3 ? n.__lit ? 2.5 : 1.45 : stateVis === "hi" ? 1 : 0.52;
+      return baseScale(n) * stateScale(n, stateVis) * scale;
+    }
     let s = baseScale(n) * stateScale(n, stateVis) * lodScale(n);
     if (state.lod && n.layer === 3 && stateVis === "normal") s *= 0.8;
     return s;
@@ -891,7 +1462,7 @@
     const t = MAT.l2[n.type] ? n.type : "person";
     if (vis === "ghost") return MAT.l2ghost[t];
     if (vis === "hi") return MAT.l2hi[t];
-    if (vis === "dim" || n.__lod === "far") return MAT.l2dim[t];
+    if (state.view === "timeline" || vis === "dim" || n.__lod === "far") return MAT.l2dim[t];
     return MAT.l2[t];
   }
   function spMaterialFor(n, vis) {
@@ -901,6 +1472,7 @@
     const t = MAT.sp[n.type] ? n.type : "person";
     if (vis === "ghost") return MAT.spghost[t];
     if (vis === "hi") return MAT.sphi[t];
+    if (state.view === "timeline" && vis === "normal") return n.__lit ? MAT.sweep : MAT.timeline;
     if (vis === "dim" || n.__lod === "far") return MAT.spdim[t];
     return MAT.sp[t];
   }
@@ -1456,6 +2028,7 @@
   }
 
   function twoDCenterY() {
+    if (orbit) return orbit.bounds.y;
     return (twoD ? twoD.height : window.innerHeight) * 0.5 + 20;
   }
 
@@ -1463,7 +2036,7 @@
     const d = twoD;
     if (!d) return { x: 0, y: 0 };
     return {
-      x: d.width * 0.5 + ((wx || 0) - d.cam.x) * d.cam.scale,
+      x: (orbit ? orbit.bounds.x : d.width * 0.5) + ((wx || 0) - d.cam.x) * d.cam.scale,
       y: twoDCenterY() + ((wy || 0) - d.cam.y) * d.cam.scale,
     };
   }
@@ -1472,7 +2045,7 @@
     const d = twoD;
     if (!d) return { x: 0, y: 0 };
     return {
-      x: d.cam.x + (sx - d.width * 0.5) / d.cam.scale,
+      x: d.cam.x + (sx - (orbit ? orbit.bounds.x : d.width * 0.5)) / d.cam.scale,
       y: d.cam.y + (sy - twoDCenterY()) / d.cam.scale,
     };
   }
@@ -1486,7 +2059,7 @@
     const d = twoD;
     if (!d) return;
     const wantedScale = clamp(scale, TWO_D_MIN_SCALE, TWO_D_MAX_SCALE);
-    if (!ms || ms <= 0) {
+    if (reducedMotion || !ms || ms <= 0) {
       d.cam.x = x;
       d.cam.y = y;
       d.cam.scale = wantedScale;
@@ -1507,7 +2080,7 @@
     const d = twoD;
     if (!d || !d.camAnim) return false;
     const a = d.camAnim;
-    const t = clamp((now - a.start) / Math.max(1, a.ms), 0, 1);
+    const t = reducedMotion ? 1 : clamp((now - a.start) / Math.max(1, a.ms), 0, 1);
     const e = 1 - Math.pow(1 - t, 3);
     d.cam.x = a.sx + (a.ex - a.sx) * e;
     d.cam.y = a.sy + (a.ey - a.sy) * e;
@@ -1814,15 +2387,17 @@
     // sparse days stay narrow instead of turning into isolated blocks. When
     // there are many sparse days the widths shrink together so the band keeps
     // a readable aspect ratio instead of stretching into a thin line.
-    const DAY_BASE = 58, DAY_K = 27, DAY_MAX = 640, BAND_ASPECT = 7;
+    const DAY_BASE = 58, DAY_K = 27, DAY_MAX = 640;
+    const narrow = d.width <= 760;
+    const BAND_ASPECT = narrow ? 1.65 : 4.6;
     const rawWidth = (count) => clamp(DAY_BASE + Math.sqrt(count) * DAY_K, DAY_BASE, DAY_MAX);
     const rawTotal = rawDays.reduce((sum, b) => sum + rawWidth(b.points.length), 0) || 1;
-    const widthFactor = clamp((bandH * BAND_ASPECT) / rawTotal, 0.12, 1.35);
+    const widthFactor = Math.min((bandH * BAND_ASPECT) / rawTotal, 1.35);
     let cursorX = 0;
     const days = [];
     for (const bucket of rawDays) {
       const count = bucket.points.length;
-      const w = Math.max(16, rawWidth(count) * widthFactor);
+      const w = rawWidth(count) * widthFactor;
       days.push({
         day: bucket.day,
         ms: bucket.ms,
@@ -1859,7 +2434,7 @@
         const item = {
           id: n.id, node: n, x, y, seq: l3Items.length,
           minDist: 11,
-          minX: day.x0 + 2, maxX: day.x1 - 2,
+          minX: day.x0 + Math.min(2, day.w / 10), maxX: day.x1 - Math.min(2, day.w / 10),
           minY: bandTop + 6, maxY: bandBottom - 6,
         };
         l3Items.push(item);
@@ -1954,8 +2529,10 @@
     }
     collide(l3Items.concat(l2Items), 3);
     for (const it of l3Items.concat(l2Items)) {
-      fix(it.node, it.x, it.y);
-      if (it.node.layer === 3) pointPos.set(it.node.id, { x: it.x, y: it.y });
+      // Keep the time axis exact. Soften the silhouette of the band at both ends.
+      const t = 2 * it.x / totalW;
+      const taper = 1 - 0.25 * Math.pow(Math.min(1, Math.abs(t)), 4);
+      fix(it.node, it.x, it.y * taper - Math.sin(t * Math.PI) * bandH * 0.06);
     }
     const typeNodes = scope.nodes.filter((n) => n.layer === 1).sort((a, b) => a.type.localeCompare(b.type));
     const typeY = bandTop - 84;
@@ -1974,7 +2551,8 @@
       y: axisY,
       bandTop,
       bandBottom,
-      days: axisDays,
+      days: axisDays, narrow,
+      spacing: Math.sqrt(totalW * bandH / Math.max(1, points.length)),
     };
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, count = 0;
     for (const n of scope.nodes) {
@@ -2016,8 +2594,15 @@
     }
     const maxR = n.layer === 0 ? 26 : n.layer === 1 ? 15 : n.layer === 2 ? 10 : 6;
     let out = Math.min(r, maxR);
+    if (state.view === "galaxy" && n.layer >= 2) {
+      out = Math.max(out, (n.layer === 2 ? 2.4 : 1.35) * (scope.nodes.length > 1200 ? 0.65 : 1));
+    }
     if (n.layer === 3 && z < 0.5 && viewVis === "normal" && state.view !== "timeline") out *= 0.75;
-    if (n.layer === 3 && state.view === "timeline") out = Math.max(out, 2.2);
+    if (n.layer === 3 && state.view === "timeline") {
+      const spacing = (scope.__timelineAxis?.spacing || 12) * z;
+      const cap = clamp(spacing * 0.23, 0.74, 3.4);
+      out = viewVis === "hi" ? Math.max(3, out) : Math.min(cap, Math.max(out, 1.8));
+    }
     return out;
   }
 
@@ -2030,6 +2615,7 @@
         if (n.archived || flags.includes("no-evidence")) return palette.muted;
       }
     }
+    if (n.layer === 3) return palette.accent;
     return typeColor(n.type);
   }
 
@@ -2102,6 +2688,7 @@
   }
 
   function collectCandidates2D(cx, cy, opts = {}) {
+    if (orbit) return pickOrbit(cx, cy);
     const d = twoD;
     if (!d || !scope) return [];
     const camX = d.cam.x, camY = d.cam.y, scale = d.cam.scale;
@@ -2226,7 +2813,7 @@
     if (d.pickFrame) return;
     d.pickFrame = requestAnimationFrame(() => {
       d.pickFrame = 0;
-      if (!twoD || !scope || twoD.dragging || (twoD.pointerDown && twoD.pointerDown.moved)) return;
+      if (!twoD || !scope || !lastPointer || orbit?.intro || twoD.dragging || (twoD.pointerDown && twoD.pointerDown.moved)) return;
       const candidates = collectCandidates2D(sx, sy, { hover: true, pointerType });
       twoD.hoverCandidates = candidates;
       apply2DPickHover(candidates);
@@ -2266,7 +2853,7 @@
     const before = screenToWorld2D(localX, localY);
     const nextScale = clamp(d.cam.scale * factor, TWO_D_MIN_SCALE, TWO_D_MAX_SCALE);
     d.cam.scale = nextScale;
-    d.cam.x = before.x - (localX - d.width * 0.5) / nextScale;
+    d.cam.x = before.x - (localX - (orbit ? orbit.bounds.x : d.width * 0.5)) / nextScale;
     d.cam.y = before.y - (localY - twoDCenterY()) / nextScale;
     d.camAnim = null;
     labelsDirty = true;
@@ -2407,6 +2994,7 @@
   function draw2D() {
     const d = twoD;
     if (!d || !scope) return;
+    if (orbit) orbit.dirty = true;
     d.needsRender = false;
     sync2DSize();
     d.needsRender = false;
@@ -2414,6 +3002,7 @@
     const width = d.width, height = d.height;
     ctx.setTransform(d.dpr, 0, 0, d.dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
+    if (orbit) return;
 
     if (partitionActive()) {
       draw2DPartitions(ctx);
@@ -2426,8 +3015,37 @@
     if (state.view === "timeline") {
       const axis = scope.__timelineAxis;
       if (axis && axis.days && axis.days.length) {
+        const nowMs = timelineNowMs();
+        let lo = 0, hi = axis.days.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (axis.days[mid].ms <= nowMs) lo = mid + 1; else hi = mid;
+        }
+        const day = axis.days[Math.max(0, lo - 1)];
+        const next = axis.days[lo];
+        const progress = clamp((nowMs - day.ms) / Math.max(1, (next?.ms ?? (day.ms + DAY_MS)) - day.ms), 0, 1);
+        const worldX = state.timeCursor >= 1 ? axis.x1 : day.x0 + (day.x1-day.x0)*progress;
+        const x = originX + (worldX-camX)*scale;
+        const top = originY + (axis.bandTop-camY)*scale;
+        const bottom = originY + (axis.bandBottom-camY)*scale;
+        ctx.save();
+        ctx.translate(x - 8, (top + bottom) / 2);
+        ctx.scale(68, Math.max(1, (bottom - top) * 0.75));
+        const beam = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+        beam.addColorStop(0, "#68e9ff65"); beam.addColorStop(1, "#54dfff00");
+        ctx.fillStyle = beam;
+        ctx.beginPath(); ctx.arc(0, 0, 1, 0, TAU); ctx.fill();
+        ctx.restore();
+        const streak = ctx.createLinearGradient(0,top,0,bottom);
+        streak.addColorStop(0,"#aeffff00"); streak.addColorStop(0.5,"#aeffffee"); streak.addColorStop(1,"#aeffff00");
+        ctx.fillStyle = streak;
+        ctx.fillRect(x-1,top,2,bottom-top);
         const axisScreenY = originY + (axis.y - camY) * scale;
         ctx.save();
+        glow(ctx, x, axisScreenY, 17, "#85edff");
+        ctx.strokeStyle = palette.accent;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();ctx.moveTo(originX+(axis.x0-camX)*scale,axisScreenY);ctx.lineTo(x,axisScreenY);ctx.stroke();
         ctx.strokeStyle = palette.muted;
         ctx.lineWidth = 1;
         ctx.globalAlpha = 0.32;
@@ -2454,7 +3072,7 @@
     const edgeLod = dense && scale < 0.32;
     ctx.save();
     ctx.lineCap = "round";
-    for (const e of linksFor2D()) {
+    for (const e of state.view === "timeline" ? [] : linksFor2D()) {
       if (!linkVisibleFor(e)) continue;
       const a = e.source, b = e.target;
       if (!a || !b) continue;
@@ -2472,7 +3090,7 @@
       const ghost = !active
         && (a.__vis === "ghost" || b.__vis === "ghost" || a.__vis === "dim" || b.__vis === "dim");
       ctx.strokeStyle = active ? palette.accent : (ghost ? mix(palette.muted, palette.bg0, 0.76) : linkColorFor(e));
-      ctx.globalAlpha = active ? 0.85 : (ghost ? 0.16 : (anyHover ? 0.6 : 0.5));
+      ctx.globalAlpha = active ? 0.72 : (ghost ? 0.10 : (anyHover ? 0.28 : 0.23));
       ctx.lineWidth = Math.max(0.5, Math.min(3, linkWidthFor(e) * clamp(scale * 0.85, 0.6, 1.8)));
       const dx = pbx - pax, dy = pby - pay;
       const len = Math.sqrt(dx * dx + dy * dy);
@@ -2517,7 +3135,8 @@
       ctx.restore();
     }
 
-    const haloLod = dense && scale < 0.5;
+    const timeline = state.view === "timeline";
+    const haloLod = dense && (scale < 0.5 || timeline && scale < 0.9);
     const nodes = scope.nodes;
     for (const n of nodes) {
       if (isBlocked(n)) { n.__sx = NaN; continue; }
@@ -2534,8 +3153,18 @@
       const r = nodeScreenRadius2D(n, scale, vis);
       n.__sx = px; n.__sy = py; n.__sr = r;
       if (r < 0.45) continue;
-      const alpha = vis === "ghost" ? 0.18 : vis === "dim" ? 0.42 : 0.92;
+      let alpha = vis === "ghost" ? 0.18 : vis === "dim" ? 0.42 : 0.92;
+      if (timeline && vis === "normal") {
+        if (n.layer === 2) alpha *= dense ? 0.46 : 0.76;
+        if (n.layer === 3 && dense) alpha *= 0.48 + 0.52 * (n.__size - 5) / 3.6;
+      }
       ctx.globalAlpha = alpha;
+      if (n.layer === 2 && vis !== "ghost" && vis !== "dim" && !haloLod && !timeline) {
+        const hr = r * 3.7;
+        ctx.drawImage(glowSprite2D(color), px - hr, py - hr, hr * 2, hr * 2);
+      }
+      if (state.view === "timeline" && n.layer === 3 && n.__timeMs != null
+          && timelineNowMs() - n.__timeMs < DAY_MS) glow(ctx, px, py, r * 6.4, "#5adfff");
       if (vis === "hi") {
         ctx.save();
         ctx.shadowColor = color;
@@ -2940,6 +3569,7 @@
     const keep = new Set();
     for (const item of acceptedLabels) {
       const n = item.node;
+      if (state.view === "timeline" && n && (n.layer === 0 || isBlocked(n))) continue;
       let wx, wy;
       if (n) {
         wx = n.__2x || 0;
@@ -3001,6 +3631,10 @@
         el._color = item.color;
         el._dot.style.setProperty("--c", item.color);
       }
+      if (n?.id === state.selectedId && state.view === "timeline" && sx >= 0 && sx <= d.width) {
+        const margin = Math.min(d.width / 2, item.boxW / 2 + 20);
+        sx = clamp(sx, margin, d.width - margin);
+      }
       const tf = `translate(${sx.toFixed(1)}px, ${sy.toFixed(1)}px) translate(-50%, -50%)`;
       if (el._tf !== tf) { el._tf = tf; el.style.transform = tf; }
     }
@@ -3033,11 +3667,15 @@
       updateLabels();
       if (state.view === "focus") updateFocusGuide();
     }
-    if (active) updateRenderStatus();
+    if (orbit && (orbit.intro || orbit.flash || orbit.dirty || active)) {
+      if (drawOrbit(now)) active = true;
+    }
+    if (active && !orbit && state.view !== "timeline") updateRenderStatus();
     return active;
   }
 
   function dispose3DResources() {
+    cameraFlight = null;
     disposePartitionObjects();
     if (axisGroup) disposeAxis();
     for (const key of [...clusterObjects.keys()]) disposeClusterObject(key);
@@ -3099,8 +3737,9 @@
       .linkColor(linkColorFor)
       .linkWidth(linkWidthFor)
       .linkVisibility(linkVisibleFor)
-      .linkOpacity(1)
+      .linkOpacity(0.16)
       .linkDirectionalParticles(0)
+      .enablePointerInteraction(false)
       .enableNodeDrag(false)
       .d3AlphaDecay(0.03)
       .cooldownTicks(220)
@@ -3303,6 +3942,7 @@
   }
 
   function linkWidthFor(link) {
+    if (!is2DMode() && link.id !== state.hoverEdge && link.id !== state.selectedEdge) return 0;
     if (link.id && (link.id === state.hoverEdge || link.id === state.selectedEdge)) return 3.2;
     const active = linkActive(link);
     const far = state.lod && !active;
@@ -3312,6 +3952,7 @@
   }
 
   function linkVisibleFor(link) {
+    if (orbit) return false;
     if (state.view === "timeline") return false;
     const selected = link.id && (link.id === state.hoverEdge || link.id === state.selectedEdge);
     if (selected) return true;
@@ -3358,11 +3999,16 @@
   function updateRenderStatus() {
     const el = $("renderStatus");
     if (!el || !scope) return;
+    if (orbit) { el.textContent = $("sceneCount").textContent; return; }
     let visibleNodes = 0;
     for (const n of scope.nodes) {
       if (!isBlocked(n)) visibleNodes++;
     }
     let visibleEdges = 0;
+    if (state.view === "timeline") {
+      el.textContent = `已点亮 ${visibleNodes}/${scope.nodes.length} 个节点`;
+      return;
+    }
     if (is2DMode()) {
       for (const l of scope.__prunedLinks || []) {
         const a = l.source, b = l.target;
@@ -3394,6 +4040,7 @@
     if (max === min) max = min + 86400000;
     scope.__minMs = min;
     scope.__maxMs = max;
+    scope.__wholeDays = true;
 
     for (const n of scope.nodes) {
       if (n.layer === 0) { n.__timeMs = null; n.__latestMs = null; continue; }
@@ -3401,6 +4048,7 @@
       const byTs = n.ts ? Date.parse(n.ts) : null;
       const own = byDay != null ? byDay : (Number.isFinite(byTs) ? byTs : null);
       n.__timeMs = own;
+      if (own != null && own % DAY_MS !== 0) scope.__wholeDays = false;
       n.__latestMs = own;
     }
     for (const n of scope.nodes) {
@@ -3481,6 +4129,11 @@
   async function loadScope(id, keepView, pushHistory, opts = {}) {
     if (!id) return false;
     const token = ++scopeToken;
+    if (state.loadingFull) {
+      stopFullLoadTicker(performance.now());
+      state.fullLoadMs = null;
+      updateOverviewBar();
+    }
     const mode = opts.mode || "overview";
     const cacheKey = scopeCacheKey(id, mode);
     const cached = scopeCache.get(cacheKey);
@@ -3520,6 +4173,7 @@
   }
 
   function syncScopeURL(id, push) {
+    $("backToAdmin").href = "./index.html" + (id ? "?scope=" + encodeURIComponent(id) : "");
     try {
       const url = new URL(location.href);
       if (id) url.searchParams.set("scope", id);
@@ -3596,7 +4250,8 @@
       bar.classList.remove("full");
     } else {
       const elapsed = state.fullLoadMs != null ? `（加载 ${(state.fullLoadMs / 1000).toFixed(1)}s）` : "";
-      textEl.innerHTML = `完整图谱 · <b>${scope.nodes.length}</b> 个节点 / <b>${scope.edges.length}</b> 条边${elapsed}`;
+      const name = ov?.maxPointsApplied ? "已达 maxPoints 上限" : "完整图谱";
+      textEl.innerHTML = `${name} · <b>${scope.nodes.length}</b> 个节点 / <b>${scope.edges.length}</b> 条边${elapsed}`;
       loadBtn.hidden = true;
       backBtn.hidden = false;
       bar.classList.add("full");
@@ -3629,7 +4284,8 @@
 
   async function loadFullGraph(opts = {}) {
     if (!scope) return false;
-    if (state.loadingFull) return false;
+    if (scopeLoading || state.loadingFull) return false;
+    const expected = scopeToken;
     const scopeId = scope.id;
     if (!opts.auto) {
       const totalNodes = scope.overview ? (scope.overview.totalNodes || scope.nodes.length) : scope.nodes.length;
@@ -3641,11 +4297,14 @@
       );
       if (!ok) return false;
     }
+    if (scopeToken !== expected || scopeLoading || state.loadingFull || scope?.id !== scopeId) return false;
+    const token = ++scopeToken;
     const cacheKey = scopeCacheKey(scopeId, "full");
     const cached = scopeCache.get(cacheKey);
     const started = startFullLoadTicker();
     try {
       const payload = cached || await fetchScopePayload(scopeId, "full");
+      if (!alive || token !== scopeToken || scope?.id !== scopeId) return false;
       if (!cached) {
         scopeCache.set(cacheKey, payload);
         trimScopeCache(cacheKey);
@@ -3664,6 +4323,7 @@
       showToast(cached ? "已从缓存打开完整图谱" : `完整图谱已加载（${(elapsed / 1000).toFixed(1)}s）`);
       return true;
     } catch (error) {
+      if (token !== scopeToken) return false;
       stopFullLoadTicker(started);
       state.fullLoadMs = null;
       updateOverviewBar();
@@ -3673,12 +4333,14 @@
   }
 
   async function switchToOverview() {
-    if (!scope || state.loadingFull) return false;
+    if (!scope || scopeLoading || state.loadingFull) return false;
+    const token = ++scopeToken;
     const scopeId = scope.id;
     const cacheKey = scopeCacheKey(scopeId, "overview");
     const cached = scopeCache.get(cacheKey);
     try {
       const payload = cached || await fetchScopePayload(scopeId, "overview");
+      if (!alive || token !== scopeToken || scope?.id !== scopeId) return false;
       if (!cached) {
         scopeCache.set(cacheKey, payload);
         trimScopeCache(cacheKey);
@@ -3692,6 +4354,7 @@
       showToast("已切回概览");
       return true;
     } catch (error) {
+      if (token !== scopeToken) return false;
       showToast("切回概览失败：" + (error && error.message ? error.message : error));
       return false;
     }
@@ -3715,6 +4378,15 @@
   function applyScope(next, keepView, opts = {}) {
     const preserve = !!opts.preserve;
     const fast = !!opts.fast;
+    if (!preserve) {
+      foldedForTools = false;
+      galaxyReturn = null;
+      drawer.classList.remove("folded");
+      $("sheetToggle").setAttribute("aria-expanded", "true");
+      $("sheetToggle").textContent = "收起详情";
+    }
+    hideOrbit();
+    disposeStarBatches();
     next = trimToMaxPoints(next);
     const previous = preserve ? {
       selectedId: state.selectedId,
@@ -3729,7 +4401,11 @@
     scope = next;
     state.scopeId = next.id;
     state.overview = next.overview || null;
-    state.dataMode = next.overview ? "overview" : "full";
+    if (!keepView) {
+      state.view = "galaxy";
+      if (graph?.camera().view?.enabled) graph.camera().clearViewOffset();
+      if (axisGroup) axisGroup.visible = false;
+    }
     state.hoverId = null;
     state.hoverEdge = null;
     scope.__clusters = null;
@@ -3808,6 +4484,8 @@
       if (state.subgraphCenter && !nodeById.has(state.subgraphCenter)) state.subgraphCenter = null;
       if (!state.selectedId && !state.selectedEdge) drawer.classList.remove("open");
     }
+    $("searchFull").hidden = !state.query || state.matches.size || state.dataMode !== "overview";
+    updateEmptyScene();
     rebuildPrunedEdges();
 
     // ForceGraph mutates link.source/target into node objects, so always hand
@@ -3853,16 +4531,13 @@
     updateBreadcrumb();
     updateOverviewBar();
     updateFocusControls();
-    if (!keepView) {
-      state.view = "galaxy";
-      syncViewChrome();
-    }
+    if (!keepView) syncViewChrome();
     timelinePanel.classList.toggle("show", state.view === "timeline");
     healthPanel.classList.toggle("show", state.view === "health");
 
     if (is2DMode()) {
       setTimeout(() => {
-        if (!scope || !is2DMode()) return;
+        if (!alive || scope !== next || !is2DMode()) return;
         sync2DSize();
         if (state.view === "timeline") {
           setupTimeline();
@@ -3873,6 +4548,11 @@
           scope.__layout2DKey = "";
           setup2DGalaxyLayout(true);
           fit2DCamera(false);
+          if (!fast && !reducedMotion && !preserve && twoD) {
+            const {x, y, scale} = twoD.cam;
+            twoD.cam.scale *= 0.62;
+            animate2DCamera(x, y, scale, 760);
+          }
           applyVisuals();
         }
         if (preserve && state.selectedId) {
@@ -3891,6 +4571,7 @@
     // layout and camera there). Touching render props earlier can tick a null
     // layout in this build.
     setTimeout(() => {
+      if (!alive || scope !== next || is2DMode()) return;
       applyVisuals();
       applyDecorationOrientation();
       syncGraphSize();
@@ -3904,6 +4585,7 @@
       // ForceGraph3D snaps the camera to its auto-fit position on the first
       // update pass; re-apply our framing after that pass lands.
       setTimeout(() => {
+        if (!alive || scope !== next || is2DMode() || state.selectedId) return;
         if (!preserve && (state.view === "galaxy" || state.view === "health")) flyGalaxy(1000);
       }, 320);
       setTimeout(() => {
@@ -4028,6 +4710,7 @@
   }
 
   function flyGalaxy(ms = 900) {
+    if (reducedMotion) ms = 0;
     if (is2DMode()) {
       fit2DCamera(ms > 0);
       return;
@@ -4035,14 +4718,14 @@
     if (!graph) return;
     if (partitionActive() && (state.view === "galaxy" || state.view === "health")) {
       // 分区是规则网格，抬高视角并后退，保证全部区域都落在画面内。
-      graph.cameraPosition({ x: 0, y: 760, z: 1020 }, { x: 0, y: 0, z: 0 }, ms);
+      moveCamera3D({ x: 0, y: 760, z: 1020 }, { x: 0, y: 0, z: 0 }, ms);
       return;
     }
     if (isPlanar()) {
-      graph.cameraPosition({ x: 0, y: 0, z: 1040 }, { x: 0, y: 0, z: 0 }, ms);
+      moveCamera3D({ x: 0, y: 0, z: 1040 }, { x: 0, y: 0, z: 0 }, ms);
       return;
     }
-    graph.cameraPosition({ x: 0, y: 286, z: 788 }, { x: 0, y: 0, z: 0 }, ms);
+    moveCamera3D({ x: 0, y: 286, z: 788 }, { x: 0, y: 0, z: 0 }, ms);
   }
 
   // Planar mode reuses the same renderer, objects and data; only the fourth
@@ -4082,8 +4765,6 @@
     button.textContent = planar ? "2D" : "3D";
     button.classList.toggle("active", planar);
     button.setAttribute("aria-pressed", planar ? "true" : "false");
-    // The timeline places dates along Z, so the toggle only previews its
-    // effect there; say so instead of implying the current view is flat.
     button.title = planar
       ? "当前 2D 平面视图（独立 Canvas 渲染器），点击切回 3D 立体视图"
       : "当前 3D 立体视图（按需初始化 WebGL），点击切换到 2D 平面视图";
@@ -4127,7 +4808,7 @@
     scope.__layout2DKey = "";
     scope.__partitions = null;
     scope.__partitionSig = "";
-    scope.__timelineAxis = null;
+    if (state.view !== "timeline") scope.__timelineAxis = null;
     if (!is2DMode()) disposePartitionObjects();
     if (state.view === "focus" || state.view === "timeline") {
       labelsDirty = true;
@@ -4189,9 +4870,12 @@
         return;
       }
       setModeBusy(false);
-      if (state.mode === "3d") return;
+      if (toastEl.textContent === "正在加载 3D 引擎…") toastEl.classList.remove("show");
+      if (!alive || state.mode === "3d") return;
     }
     state.mode = next;
+    if (!reducedMotion) $(next === "2d" ? "graph2d" : "graph").animate?.(
+      [{ opacity: 0.15 }, { opacity: 1 }], { duration: 360, easing: "ease-out" });
     writeStore(MODE_KEY, state.mode);
     applyModeButton();
     closePickMenu();
@@ -4236,7 +4920,6 @@
       if (state.selectedId) drawer.classList.add("open");
       updateBreadcrumb();
       updateFocusControls();
-      showToast("已切换到 2D 视图：独立 Canvas 渲染与平面力导向布局");
       return;
     }
     // 2D -> 3D: 隐藏 2D 画布但保留其位置，按需重建 WebGL 与材质，再恢复当前 scope / 选择状态。
@@ -4257,8 +4940,11 @@
     graph.cooldownTicks(state.view === "galaxy" || state.view === "health" ? 150 : 1);
     graph.warmupTicks(0);
     syncGraphSize();
+    if (orbit) centerOrbit();
+    wakeLoop();
+    const activeGraph = graph, activeScope = scope;
     setTimeout(() => {
-      if (!scope || is2DMode()) return;
+      if (!alive || !scope || graph !== activeGraph || scope !== activeScope || is2DMode()) return;
       applyDecorationOrientation();
       applyVisuals();
       if (state.view === "focus") {
@@ -4275,7 +4961,6 @@
       updateFocusControls();
       updateRenderStatus();
     }, 90);
-    showToast("已切换到 3D 视图：WebGL 已按需初始化");
   }
 
   function syncChromeHeight() {
@@ -4283,6 +4968,7 @@
     if (!chrome) return;
     const bottom = chrome.getBoundingClientRect().bottom;
     document.documentElement.style.setProperty("--chrome-top", Math.round(bottom + 6) + "px");
+    refreshScene();
   }
 
   function loadToolsPreference() {
@@ -4315,14 +5001,20 @@
     updateFocusControls();
   }
 
-  function setToolsCollapsed(collapsed, opts = {}) {
+  function setToolsCollapsed(collapsed) {
     state.toolsCollapsed = !!collapsed;
+    if (!collapsed && innerWidth <= 760 && drawer.classList.contains("open") && !drawer.classList.contains("folded")) {
+      foldedForTools = true;
+      collapseSheet(true);
+    } else if (collapsed && foldedForTools) {
+      foldedForTools = false;
+      collapseSheet(false);
+    }
     writeStore(TOOLS_KEY, state.toolsCollapsed ? "1" : "0");
     updateToolsToggle();
     syncChromeHeight();
     labelsDirty = true;
     schedule2DRender();
-    if (!opts.silent) showToast(state.toolsCollapsed ? "筛选与工具已收起" : "筛选与工具已展开");
   }
 
   function normTime(n) {
@@ -4350,7 +5042,7 @@
   function updateFocusGuide() {
     const guide = $("focusGuide");
     if (!guide) return;
-    if (state.view !== "focus") { guide.classList.remove("show"); return; }
+    if (orbit || state.view !== "focus") { guide.classList.remove("show"); return; }
     const use2D = is2DMode() && twoD;
     const height = use2D ? twoD.height
       : ((graph && graph.height && graph.height()) || window.innerHeight);
@@ -4393,21 +5085,24 @@
   function setupFocus() {
     if (!scope) return;
     let target = state.selectedId && nodeById.get(state.selectedId);
+    const parent = nodeById.get(state.subgraphCenter);
+    if (target?.layer === 3 && parent?.layer === 2 && hopAdj.get(parent.id)?.has(target.id)) target = parent;
     if (!target || target.layer === 0) {
       let best = null;
       for (const n of scope.nodes) {
         if (n.layer !== 2) continue;
         if (!best || (n.counts && n.counts.points || 0) > (best.counts && best.counts.points || 0)) best = n;
       }
-      target = best || scope.nodes[0];
+      target = best || scope.nodes.find(n => n.layer === 3);
+      if (!target) { hideOrbit(); renderDetail(null); updateEmptyScene(); return; }
       state.selectedId = target.id;
     }
     const startId = target.id;
     const hopLimit = focusHopLimit();
     const hop = new Map([[startId, 0]]);
     const queue = [startId];
-    while (queue.length) {
-      const id = queue.shift();
+    for (let i = 0; i < queue.length; i++) {
+      const id = queue[i];
       const h = hop.get(id);
       if (h >= hopLimit) continue;
       for (const nb of hopAdj.get(id) || []) {
@@ -4418,6 +5113,8 @@
       n.__hop = hop.has(n.id) ? hop.get(n.id) : UNREACHABLE_HOP;
       n.fx = null; n.fy = null; n.fz = null;
     }
+    if (target.layer === 2) { showOrbit(target, hop); return; }
+    hideOrbit();
     if (is2DMode()) {
       setup2DFocusLayout(startId, hop, hopLimit);
       applyVisuals();
@@ -4459,9 +5156,9 @@
     graph.d3Force("galaxy", null);
     graph.cooldownTicks(1);
     graph.d3ReheatSimulation();
-    graph.cameraPosition(isPlanar()
+    moveCamera3D(isPlanar()
       ? { x: 0, y: 0, z: 700 }
-      : { x: 0, y: 0, z: 620 }, { x: 0, y: 0, z: 0 }, 900);
+      : { x: 0, y: 0, z: 620 }, { x: 0, y: 0, z: 0 }, reducedMotion ? 0 : 440);
 
     applyVisuals();
     renderDetail(nodeById.get(startId));
@@ -4472,12 +5169,28 @@
     updateFocusControls();
   }
 
+  function frameTimeline() {
+    const b = sceneBounds();
+    if (is2DMode()) {
+      const axis = scope.__timelineAxis;
+      if (!axis || !twoD) return;
+      const scale = clamp(Math.min((b.right - 44) / Math.max(1, axis.x1 - axis.x0),
+        (b.bottom-b.top-90) / Math.max(1, axis.y-axis.bandTop)), TWO_D_MIN_SCALE, 2.2);
+      animate2DCamera((axis.x0+axis.x1)/2 + (twoD.width/2-b.x)/scale,
+        (axis.bandTop+axis.y)/2 + (twoDCenterY()-b.y)/scale, scale, 0);
+    } else if (graph) {
+      const camera = graph.camera();
+      camera.setViewOffset(b.w,b.h,b.w/2-b.x,b.h/2-b.y,b.w,b.h);
+      const z = Math.max(650, b.h * 970 / b.right, b.h * 650 / Math.max(160,b.bottom-b.top));
+      moveCamera3D({ x: -z, y: z*0.18, z: -z*0.1 }, { x: 0, y: 0, z: 0 }, 0, {x:0, y:1, z:0});
+    }
+  }
+
   function setupTimeline() {
     if (!scope) return;
     if (is2DMode()) {
       setup2DTimelineLayout();
-      state.timeCursor = 1;
-      state.playing = false;
+      frameTimeline();
       updatePlayIcon();
       updateTimelineUI();
       applyVisuals();
@@ -4486,21 +5199,19 @@
       renderLegend();
       return;
     }
-    // A single ordered helix: angle advances with creation order, z with the
-    // memory day. Radius widens over time so the newest memories sit outside.
+    // Spread the chronological sequence over a disk perpendicular to Z.
+    // The golden angle avoids bright clumps on busy days.
     const points = scope.nodes
       .filter((n) => n.layer === 3)
       .sort((a, b) => (a.__timeMs ?? scope.__minMs) - (b.__timeMs ?? scope.__minMs) || a.id.localeCompare(b.id));
-    const span = Math.max(1, points.length - 1);
     const pointPos = new Map();
     points.forEach((n, i) => {
-      const frac = i / span;
       const t = normTime(n);
-      const a = frac * Math.PI * 5.8 + typeAngle(n.type) * 0.1 + (hash(n.id + "a") - 0.5) * 0.18;
-      const r = 138 + frac * 118 + (hash(n.id + "r") - 0.5) * 26;
+      const a = i * 2.399963;
+      const r = 184 * Math.sqrt(hash(n.id + "r"));
       const x = Math.cos(a) * r;
-      const y = Math.sin(a) * r + (hash(n.id + "y") - 0.5) * 34;
-      const z = zAt(t) + (hash(n.id + "z") - 0.5) * 30;
+      const y = Math.sin(a) * r;
+      const z = zAt(t) + (hash(n.id + "z") - 0.5) * 14;
       fixNode(n, x, y, z);
       pointPos.set(n.id, { x, y, z });
     });
@@ -4530,14 +5241,12 @@
     graph.d3Force("galaxy", null);
     graph.cooldownTicks(1);
     graph.d3ReheatSimulation();
-    graph.cameraPosition({ x: -1080, y: 250, z: -240 }, { x: 0, y: 0, z: 0 }, 950);
-    state.timeCursor = 1;
-    state.playing = false;
+    frameTimeline();
     updatePlayIcon();
     updateTimelineUI();
     buildTimelineAxis();
     applyVisuals();
-    timelineVisibility();
+    timelineVisibility(true);
     updateBreadcrumb();
     renderLegend();
   }
@@ -4578,7 +5287,7 @@
     if (!graph || !graph.scene) return;
     disposeAxis();
     axisGroup = new THREE.Group();
-    const zmin = -368, zmax = 352;
+    const zmin = zAt(0), zmax = zAt(1);
     const lineMat = new THREE.LineBasicMaterial({ color: palette.accent, transparent: true, opacity: 0.24, blending: blendMode() });
     const lineGeo = new THREE.BufferGeometry().setFromPoints([
       new THREE.Vector3(0, 0, zmin),
@@ -4586,47 +5295,32 @@
     ]);
     axisGroup.add(new THREE.Line(lineGeo, lineMat));
 
-    const tickGeo = new THREE.TorusGeometry(1, 0.012, 5, 64);
+    const tickGeo = new THREE.TorusGeometry(1, 0.002, 5, 64);
     const tickMat = new THREE.MeshBasicMaterial({
       color: palette.accent, transparent: true, opacity: 0.22,
       blending: blendMode(), depthWrite: false,
     });
-    // A faint thread through every memory point in creation order makes the
-    // underlying spiral legible even when a day lands on one coil.
-    const ordered = scope.nodes.filter((n) => n.layer === 3)
-      .sort((a, b) => (a.__timeMs ?? scope.__minMs) - (b.__timeMs ?? scope.__minMs) || a.id.localeCompare(b.id));
-    if (ordered.length > 1) {
-      const spiralGeo = new THREE.BufferGeometry().setFromPoints(
-        ordered.map((n) => new THREE.Vector3(n.x, n.y, n.z))
-      );
-      const spiralMat = new THREE.LineBasicMaterial({
-        color: palette.accent, transparent: true, opacity: 0.2,
-        blending: blendMode(), depthWrite: false,
-      });
-      axisGroup.add(new THREE.Line(spiralGeo, spiralMat));
-    }
-
     const days = (scope.stats.days || []).map(parseDay).filter((t) => t != null);
     const midMs = days.length ? days[Math.floor(days.length / 2)] : (scope.__minMs + scope.__maxMs) / 2;
     const tickAt = (ms) => zmin + ((ms - scope.__minMs) / Math.max(1, scope.__maxMs - scope.__minMs)) * (zmax - zmin);
     [[scope.__minMs, zmin], [midMs, tickAt(midMs)], [scope.__maxMs, zmax]].forEach(([ms, z]) => {
       const ring = new THREE.Mesh(tickGeo, tickMat);
       ring.position.z = z;
-      ring.scale.setScalar(54);
+      ring.scale.setScalar(185);
       axisGroup.add(ring);
       const sprite = makeDateSprite(new Date(ms).toISOString().slice(0, 10));
-      sprite.position.set(0, -56, z);
+      sprite.position.set(0, -213, z);
       axisGroup.add(sprite);
     });
 
     const playhead = new THREE.Mesh(
-      new THREE.TorusGeometry(1, 0.012, 6, 96),
+      new THREE.TorusGeometry(1, 0.004, 6, 96),
       new THREE.MeshBasicMaterial({
-        color: palette.accent2, transparent: true, opacity: 0.22,
+        color: palette.accent, transparent: true, opacity: 0.78,
         blending: blendMode(), depthWrite: false,
       })
     );
-    playhead.scale.setScalar(236);
+    playhead.scale.setScalar(194);
     axisGroup.add(playhead);
     axisGroup.userData.playhead = playhead;
     axisGroup.visible = true;
@@ -4640,12 +5334,22 @@
   }
 
   function setView(view) {
+    if (view !== "timeline" && graph?.camera().view?.enabled) graph.camera().clearViewOffset();
     if (!scope) return;
     if (view === state.view && view !== "focus") {
       if (view === "galaxy" || view === "health") flyGalaxy(900);
       return;
     }
+    const saved = state.view === "focus" && view === "galaxy" && galaxyReturn?.layout === state.layoutMode ? galaxyReturn : null;
+    if (state.view === "galaxy" && view === "focus") rememberGalaxy();
+    if (state.view === "timeline") { state.playing = false; updatePlayIcon(); }
+    if (view !== "focus") {
+      hideOrbit();
+      galaxyReturn = null;
+      state.subgraphCenter = null;
+    }
     state.view = view;
+    updateEmptyScene();
     state.hoverId = null;
     state.hoverEdge = null;
     state.selectedEdge = null;
@@ -4660,6 +5364,7 @@
     timelinePanel.classList.toggle("show", view === "timeline");
     healthPanel.classList.toggle("show", view === "health");
     if (view === "health") renderQueue();
+    if (view === "timeline") renderDetail(nodeById.get(state.selectedId));
     if (is2DMode()) {
       if (view === "focus") {
         setupFocus();
@@ -4669,7 +5374,7 @@
         for (const n of scope.nodes) { n.__hop = null; }
         scope.__layout2DKey = "";
         setup2DGalaxyLayout(true);
-        fit2DCamera(true);
+        if (!saved || saved.mode !== state.mode) fit2DCamera(true);
         applyVisuals();
         updateRenderStatus();
         renderDetail(state.selectedId ? nodeById.get(state.selectedId) : null);
@@ -4682,9 +5387,10 @@
       for (const n of scope.nodes) { n.__hop = null; n.fx = null; n.fy = null; n.fz = null; }
       enterGalaxyLayout();
       applyVisuals();
-      flyGalaxy(950);
+      if (!saved || saved.mode !== state.mode) flyGalaxy(580);
       renderDetail(state.selectedId ? nodeById.get(state.selectedId) : null);
     }
+    if (saved) restoreGalaxy(saved);
     updateBreadcrumb();
     renderLegend();
     updateFocusControls();
@@ -4697,14 +5403,14 @@
   }
 
   function resetCamera() {
+    if (orbit) { centerOrbit(); orbit.dirty = true; return; }
+    if (state.view === "timeline") { frameTimeline(); return; }
     if (is2DMode()) {
       fit2DCamera(true);
       return;
     }
     if (state.view === "focus") {
-      graph.cameraPosition({ x: 0, y: 0, z: isPlanar() ? 700 : 620 }, { x: 0, y: 0, z: 0 }, 800);
-    } else if (state.view === "timeline") {
-      graph.cameraPosition({ x: -1080, y: 250, z: -240 }, { x: 0, y: 0, z: 0 }, 800);
+      moveCamera3D({ x: 0, y: 0, z: isPlanar() ? 700 : 620 }, { x: 0, y: 0, z: 0 }, reducedMotion ? 0 : 800);
     } else {
       flyGalaxy(800);
     }
@@ -4742,6 +5448,20 @@
     ensureClusters();
     syncClusterObjects(false);
     syncPartitionObjects(false);
+    if (orbit) {
+      const key = [...state.typeFilters].join() + ":" + state.recentDays;
+      if (orbit.filters !== key) { orbit.filters = key; layoutOrbit(); }
+      orbit.dirty = true;
+      if (!is2DMode()) {
+        if (!orbit.hiddenGraph) {
+          for (const obj of objects.values()) obj.visible = false;
+          scheduleLinkRefresh();
+          orbit.hiddenGraph = true;
+        }
+      } else schedule2DRender();
+      updateFocusControls();
+      return;
+    }
     const hover = state.hoverId;
     const hoverEdgeId = state.hoverEdge;
     const selectedEdgeId = state.selectedEdge;
@@ -5170,6 +5890,7 @@
   }
 
   function updateLabels(force) {
+    if (orbit) return;
     if (is2DMode()) { updateLabels2D(force); return; }
     if (!graph || !scope) return;
     if (!state.showLabels) {
@@ -5213,13 +5934,18 @@
     const keep = new Set();
     for (const item of acceptedLabels) {
       const n = item.node;
+      if (state.view === "timeline" && n && (n.layer === 0 || isBlocked(n))) continue;
       const group = item.clusterKey ? clusterObjects.get(item.clusterKey) : null;
       const x = n ? (n.x || 0) : group ? group.position.x : item.x;
       const y = n ? (n.y || 0) : group ? group.position.y : item.y;
       const z = n ? (n.z || 0) : group ? group.position.z : item.z;
       vec.set(x, y, z).project(camera);
       if (vec.z > 1 || vec.z < -1) continue;
-      const sx = (vec.x * 0.5 + 0.5) * width;
+      let sx = (vec.x * 0.5 + 0.5) * width;
+      if (n?.id === state.selectedId && state.view === "timeline" && sx >= 0 && sx <= width) {
+        const margin = Math.min(width / 2, item.boxW / 2 + 20);
+        sx = clamp(sx, margin, width - margin);
+      }
       const sy = (-vec.y * 0.5 + 0.5) * height - item.lift;
       const itemCls = item.className || "";
       if (itemCls.indexOf("region") >= 0 || itemCls.indexOf("cluster") >= 0) {
@@ -5384,6 +6110,7 @@
   }
 
   function collectCandidates(cx, cy) {
+    if (orbit) return pickOrbit(cx, cy);
     if (!graph || !scope) return [];
     const width = graph.width() || window.innerWidth;
     const height = graph.height() || window.innerHeight;
@@ -5458,7 +6185,7 @@
   }
 
   function onGraphPointerMove(ev) {
-    if (!scope || !graph || !entranceDone) return;
+    if (!scope || !graph || !entranceDone || orbit?.intro) return;
     lastPointer = { x: ev.clientX, y: ev.clientY };
     if (pickFrame) return;
     pickFrame = requestAnimationFrame(() => {
@@ -5584,16 +6311,7 @@
       return;
     }
     if (c.kind === "node") {
-      if (state.view === "focus") {
-        state.selectedId = c.node.id;
-        state.selectedEdge = null;
-        state.subgraphCenter = c.node.id;
-        setupFocus();
-        updateBreadcrumb();
-        updateFocusControls();
-      } else {
-        selectNode(c.node.id, { open: true, focusCamera: true });
-      }
+      selectNode(c.node.id, { open: true, focusCamera: true });
       return;
     }
     openEdgeDetail(c.edge);
@@ -5662,6 +6380,16 @@
   function selectNode(id, opts = {}) {
     const n = nodeById.get(id);
     if (!n) return;
+    if (orbit && (orbit.star === n || (n.layer === 3 && hopAdj.get(orbit.star.id)?.has(id)))) {
+      selectSatellite(n);
+      return;
+    }
+    const toFocus = state.view === "galaxy" && n.layer === 2 && n.type === "person" && opts.open !== false;
+    if (toFocus || orbit) {
+      orbitOrigin = orbit ? orbit.hits.find(h => h.node === n) : is2DMode()
+        ? worldToScreen2D(n.__2x, n.__2y) : projectToScreen(n, innerWidth, innerHeight);
+    }
+    if (drawer.classList.contains("folded") || (!state.toolsCollapsed && innerWidth <= 760)) collapseSheet(false);
     state.selectedId = id;
     state.selectedEdge = null;
     if (opts.subgraph !== false && state.view !== "timeline") {
@@ -5671,6 +6399,7 @@
       rebuildPrunedEdges();
       applyEdgePolicy();
     }
+    if (toFocus) { setView("focus"); return; }
     if (state.view === "focus") {
       setupFocus();
       updateBreadcrumb();
@@ -5682,7 +6411,8 @@
       drawer.classList.add("open");
     }
     applyVisuals();
-    if (opts.focusCamera !== false) flyToNode(n);
+    if (state.view === "timeline") frameTimeline();
+    else if (opts.focusCamera !== false) flyToNode(n);
     updateBreadcrumb();
     updateFocusControls();
   }
@@ -5713,7 +6443,7 @@
         schedule2DRender();
         labelsDirty = true;
       } else if (graph) {
-        graph.cameraPosition({ x: -1080, y: 250, z: -240 }, { x: 0, y: 0, z: 0 }, 800);
+        frameTimeline();
       }
     }
   }
@@ -5733,21 +6463,22 @@
     const x = n.x || 0, y = n.y || 0, z = n.z || 0;
     if (isPlanar()) {
       // Stay square to the plane so the picked node is not foreshortened.
-      graph.cameraPosition({ x, y, z: z + dist }, { x, y, z }, 800);
+      moveCamera3D({ x, y, z: z + dist }, { x, y, z }, reducedMotion ? 0 : 420);
       return;
     }
     let dx = x, dy = y, dz = z;
     const len = Math.hypot(dx, dy, dz);
     if (len < 1e-4) { dx = 0; dy = 0; dz = 1; }
     else { dx /= len; dy /= len; dz /= len; }
-    graph.cameraPosition(
+    moveCamera3D(
       { x: x + dx * dist, y: y + dy * dist + dist * 0.22, z: z + dz * dist },
       { x, y, z },
-      800
+      reducedMotion ? 0 : 420
     );
   }
 
   function rerunSearch() {
+    if (!scope) return;
     const q = compact(searchInput.value);
     state.query = q;
     if (q) {
@@ -5759,6 +6490,7 @@
       state.matches.clear();
     }
     searchHits.textContent = q ? `${state.matches.size} 命中` : "";
+    $("searchFull").hidden = !q || state.matches.size || state.dataMode !== "overview";
     applyVisuals();
   }
 
@@ -5769,10 +6501,7 @@
       .filter(Boolean)
       .sort((a, b) => a.layer - b.layer || (Number(b.importance) || 0) - (Number(a.importance) || 0))[0];
     if (!first) return;
-    state.query = "";
-    state.matches.clear();
-    searchInput.value = "";
-    searchHits.textContent = "";
+    setMobileSearch(false);
     selectNode(first.id, { open: true, focusCamera: true });
   }
 
@@ -6020,6 +6749,13 @@
     const body = $("legendBody");
     const hint = $("legendHint");
     if (!body || !scope) return;
+    if (orbit) {
+      body.innerHTML = '<div class="lg-row"><i style="--c:#ffda92"></i>当前档案</div>'
+        + '<div class="lg-row"><i class="diamond"></i>记忆点</div>'
+        + '<div class="lg-row"><i style="--c:#a09fff"></i>关联档案</div>';
+      hint.textContent = is2DMode() ? "拖动平移 · 滚轮缩放" : "拖动旋转 · 滚轮缩放";
+      return;
+    }
     const rows = [];
     rows.push(`<div class="lg-row"><i class="hollow" style="--c:${palette.accent}"></i>root · 群作用域</div>`);
     rows.push(`<div class="lg-row"><i class="hollow" style="--c:${palette.accent}"></i>L1 · 类型索引</div>`);
@@ -6032,7 +6768,7 @@
       rows.push(`<div class="lg-row"><i class="hollow" style="--c:${palette.muted}"></i>缺证据 / 已归档</div>`);
       hint.textContent = "点击队列项定位 · 合并会写回记忆库";
     } else if (state.view === "timeline") {
-      rows.push(`<div class="lg-row"><i class="line" style="--c:${palette.accent}"></i>Z 轴 = 日期</div>`);
+      rows.push(`<div class="lg-row"><i class="line" style="--c:${palette.accent}"></i>${is2DMode() ? "横轴" : "Z 轴"} = 日期</div>`);
       hint.textContent = "播放记忆生长";
     } else {
       rows.push(`<div class="lg-row"><i style="--c:${palette.accent}"></i>L3 · additive 粒子</div>`);
@@ -6191,16 +6927,30 @@
       drawer.classList.remove("open");
       return;
     }
+    drawerScroll.scrollTop = 0;
     drawerHead.innerHTML = `
       <span class="layer-chip">${n.layer === 0 ? "ROOT" : LAYER_NAME[n.layer]}</span>
+      <span class="drawer-name">${esc(truncate(nameOf(n), 24))}</span>
       ${typeChip(n)}
       ${closeButton()}`;
-    drawerHead.querySelector("[data-close]").addEventListener("click", clearSelection);
+    drawerHead.querySelector("[data-close]").addEventListener("click", () => {
+      if (orbit && orbit.star !== n) selectSatellite(orbit.star);
+      else clearSelection();
+    });
 
     if (n.layer === 0) renderRootDetail(n);
     else if (n.layer === 1) renderTypeDetail(n);
     else if (n.layer === 2) renderEntityDetail(n);
     else renderPointDetail(n);
+    if (orbit && n.layer === 3) {
+      const back = document.createElement("button");
+      back.type = "button";
+      back.className = "tool-btn";
+      back.id = "backToStar";
+      back.textContent = "← 返回「" + truncate(orbit.star.name, 16) + "」档案";
+      back.addEventListener("click", () => selectSatellite(orbit.star));
+      drawerScroll.prepend(back);
+    }
     bindActionButtons();
   }
 
@@ -6315,9 +7065,10 @@
   }
 
   function renderEntityDetail(n) {
-    const points = scope.nodes
-      .filter((x) => x.layer === 3 && x.entityId === n.id.split("|")[2])
-      .sort((a, b) => String(a.day).localeCompare(String(b.day)));
+    const points = memoriesOf(n);
+    const total = Math.max(points.length, Number(n.counts?.points) || 0);
+    const partial = total > points.length;
+    const count = partial ? points.length + " / " + total : String(points.length);
     const flags = n.flags || [];
     const status = [
       n.archived ? "已归档" : "活跃",
@@ -6336,11 +7087,17 @@
     drawerScroll.innerHTML = `
       <h2 class="detail-title">${esc(n.name)}</h2>
       <div class="detail-sub">${esc(n.summary || "暂无摘要")}</div>
+      <div class="section memory-list">
+        <div class="section-head"><h3>记忆点</h3><span class="count">${count}</span><span class="sort-note">最新在前</span>
+          ${points.length && state.view !== "timeline" ? '<button id="memoryTimeline" class="tool-btn" type="button">查看时间线　→</button>' : ""}</div>
+        <div class="point-list">${rows || (partial ? "" : '<div class="empty-note">该档案还没有记忆点。</div>')}</div>
+        ${partial ? state.dataMode === "overview" ? '<button type="button" class="tool-btn" id="loadMentions">加载完整图谱查看其余记忆</button>' : '<div class="empty-note">当前图谱只包含部分关联记忆。</div>' : ""}
+      </div>
       <div class="meta-grid">
         <dt>档案 ID</dt><dd style="font-family:var(--mono);font-size:10.5px">${esc(n.id.split("|")[2])}</dd>
         <dt>状态</dt><dd>${esc(status)}</dd>
         <dt>更新</dt><dd>${esc(fmtDay(n.ts))}</dd>
-        <dt>记忆点</dt><dd>${points.length}</dd>
+        <dt>记忆点</dt><dd>${count}</dd>
         <dt>修订</dt><dd>${n.revisions || 0}</dd>
       </div>
       ${tags ? `<div class="section"><div class="section-head"><h3>标签</h3></div><div class="tags">${tags}</div></div>` : ""}
@@ -6354,13 +7111,16 @@
           <button class="action" id="clearReview" type="button">标记已处理</button>
         </div>
       </div>` : ""}
-      <div class="section">
-        <div class="section-head"><h3>记忆点</h3><span class="count">${points.length}</span></div>
-        <div class="point-list">${rows || '<div class="empty-note">该档案还没有记忆点。</div>'}</div>
-      </div>
       <div class="section"><div class="section-head"><h3>操作</h3></div>${actionRow()}</div>`;
-    drawerScroll.querySelectorAll(".point-row").forEach((row) => {
-      row.addEventListener("click", () => selectNode(row.dataset.id, { open: true, focusCamera: true }));
+    drawerScroll.querySelector(".point-list").addEventListener("click", ev => {
+      const row = ev.target.closest(".point-row");
+      if (row) selectNode(row.dataset.id, { open: true, focusCamera: true });
+    });
+    $("loadMentions")?.addEventListener("click", () => loadFullGraph());
+    $("memoryTimeline")?.addEventListener("click", () => {
+      state.timeCursor = normTime(points[0]);
+      state.selectedId = points[0].id;
+      setView("timeline");
     });
     drawerScroll.querySelectorAll("[data-participant]").forEach((btn) => {
       btn.addEventListener("click", () => openParticipant(btn.dataset.participant));
@@ -6387,10 +7147,7 @@
   }
 
   function renderPointDetail(n) {
-    const parents = (scope.edges || [])
-      .filter((e) => e.kind === "mention" && endId(e.target) === n.id)
-      .map((e) => nodeById.get(endId(e.source)))
-      .filter(Boolean);
+    const parents = linkedNodes(n, 2);
     const tags = (n.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join("");
     const people = renderParticipantChips(n.participants);
     drawerScroll.innerHTML = `
@@ -6423,7 +7180,7 @@
     drawerScroll.querySelectorAll("[data-goto]").forEach((btn) => {
       btn.addEventListener("click", () => {
         selectNode(btn.dataset.goto, { open: true, focusCamera: false });
-        setView("focus");
+        if (state.view !== "focus") setView("focus");
       });
     });
     const attach = $("attachBtn");
@@ -6469,6 +7226,7 @@
   function updateTimelineUI() {
     if (!scope) return;
     const now = new Date(timelineNowMs()).toISOString().slice(0, 10);
+    $("timelineAxisLabel").textContent = is2DMode() ? "时间线 · 横轴日期" : "时间线 · Z 轴日期";
     $("tlDate").textContent = now;
     $("tlStart").textContent = new Date(scope.__minMs).toISOString().slice(0, 10);
     $("tlEnd").textContent = new Date(scope.__maxMs).toISOString().slice(0, 10);
@@ -6478,22 +7236,28 @@
     updatePlayhead();
   }
 
-  function timelineVisibility() {
+  function timelineVisibility(force = false) {
     if (!scope || state.view !== "timeline") return;
-    if (is2DMode()) {
-      labelsDirty = true;
-      schedule2DRender();
-      updateLabels();
-      updateRenderStatus();
-      return;
-    }
     const now = timelineNowMs();
+    const changed = scope.__labelDay !== $("tlDate").textContent;
+    if (changed) {
+      scope.__labelDay = $("tlDate").textContent;
+      labelsDirty = true;
+      updateRenderStatus();
+    }
+    if (is2DMode()) { schedule2DRender(); return; }
+    // The playhead still moves every frame. Date-only data changes visibility once per day.
+    if (!changed && scope.__wholeDays && !force) return;
     for (const n of scope.nodes) {
       const obj = objects.get(n.id);
       if (!obj) continue;
-      const hidden = state.typeFilters.size > 0 && n.layer > 0 && !state.typeFilters.has(n.type)
-        || (n.layer > 0 && n.__timeMs != null && n.__timeMs > now);
-      obj.visible = !hidden;
+      obj.visible = !isBlocked(n);
+      if (n.layer !== 3) continue;
+      const lit = obj.visible && n.__timeMs != null && now - n.__timeMs < DAY_MS;
+      if (lit === n.__lit) continue;
+      n.__lit = lit;
+      applyNodeMaterial(n, obj, n.__vis);
+      setObjectScale(obj, n, nodeScale(n, n.__vis));
     }
     updateLabels();
   }
@@ -6503,10 +7267,14 @@
     state.playing = !state.playing;
     if (state.playing && state.timeCursor >= 1) state.timeCursor = 0;
     updatePlayIcon();
-    if (!state.playing) timelineVisibility();
+    updateTimelineUI();
+    timelineVisibility();
+    wakeLoop();
   }
 
   function updatePlayIcon() {
+    $("playBtn").title = state.playing ? "暂停" : "播放记忆生长";
+    $("playBtn").setAttribute("aria-label", $("playBtn").title);
     const icon = $("playIcon");
     if (!icon) return;
     icon.innerHTML = state.playing
@@ -6528,6 +7296,42 @@
    * theme + dust
    * ------------------------------------------------------------------ */
 
+  // Cache low-resolution fractal value noise once. Only its CSS transform moves.
+  function paintNebula() {
+    const canvas = $("nebula");
+    const w = canvas.width = 768, h = canvas.height = 512;
+    const ctx = canvas.getContext("2d");
+    const image = ctx.createImageData(w, h);
+    const random = mulberry32(716);
+    const field = Float32Array.from({ length: 256 * 256 }, random);
+    const sample = (x, y) => field[(x & 255) + ((y & 255) << 8)];
+    const noise = (x, y) => {
+      const i = Math.floor(x), j = Math.floor(y);
+      const u = x - i, v = y - j;
+      const a = u*u*(3-2*u), b = v*v*(3-2*v);
+      return (sample(i,j)*(1-a)+sample(i+1,j)*a)*(1-b) + (sample(i,j+1)*(1-a)+sample(i+1,j+1)*a)*b;
+    };
+    for (let i = 0; i < w*h; ++i) {
+      const x = (i % w) / w, y = Math.floor(i/w) / h;
+      const u = 4*x - 2*y, v = (y + x*0.76 - 0.84) * 8;
+      const bend = noise(u, v*0.41) * 1.5;
+      let n = 0;
+      for (let k = 1; k <= 128; k *= 2) n += (noise(k*u, k*(v + bend)) - 0.46) / Math.pow(k,0.61);
+      const plume = Math.pow(Math.max(0,n+0.4), 2.65) * Math.exp(-0.092*v*v);
+      const purple = Math.exp(-0.29*(v-1.1)**2 - 8*(x-0.46)**2);
+      image.data[i*4] = 5 + 22*plume + 21*purple;
+      image.data[i*4+1] = 11 + 57*plume + 8*purple;
+      image.data[i*4+2] = 31 + 113*plume + 48*purple;
+      image.data[i*4+3] = 255;
+    }
+    ctx.putImageData(image,0,0);
+    for (let i=0; i<3400; ++i) {
+      const x = random()*w, y = (0.84-0.76*x/w + (random()+random()-1)*0.48)*h;
+      ctx.fillStyle = "rgba(170,203,255," + (0.16 + 0.47*random()) + ")";
+      ctx.fillRect(x,y,random(),random());
+    }
+  }
+
   function effectiveTheme() {
     return document.documentElement.dataset.theme
       || (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
@@ -6536,6 +7340,7 @@
   function applyTheme(next) {
     if (next) document.documentElement.dataset.theme = next;
     palette = readPalette();
+    if (orbit) orbit.dirty = true;
     if (is2DMode() || !graph) {
       labelsDirty = true;
       schedule2DRender();
@@ -6545,6 +7350,7 @@
       return;
     }
     disposeMaterials();
+    TEX.glow?.dispose();
     buildMaterials();
     for (const n of scope ? scope.nodes : []) {
       const obj = objects.get(n.id);
@@ -6583,8 +7389,8 @@
           x: rnd(),
           y: rnd(),
           z: rnd(),
-          r: 0.35 + Math.pow(rnd(), 2.4) * 1.8,
-          a: 0.12 + Math.random() * 0.65,
+          r: 0.26 + Math.pow(rnd(), 3.5) * 0.94,
+          a: 0.12 + rnd() * 0.52,
           colored: rnd() < 0.14,
         });
       }
@@ -6669,6 +7475,7 @@
    * ------------------------------------------------------------------ */
 
   function animateSpins(now) {
+    if (reducedMotion || orbit) return;
     if (!scope) return;
     for (const n of scope.nodes) {
       if (n.layer > 1) continue;
@@ -6748,13 +7555,13 @@
       labelsDirty = true;
       scheduleLinkRefresh();
     }
-    if (now - lastLodT < 180) return;
+    if (state.view === "timeline" || now - lastLodT < 180) return;
     lastLodT = now;
     const cx = cam.position.x, cy = cam.position.y, cz = cam.position.z;
     for (const n of scope.nodes) {
       if (n.layer <= 1) { n.__lod = "near"; continue; }
       const d = Math.hypot((n.x || 0) - cx, (n.y || 0) - cy, (n.z || 0) - cz);
-      const lod = d < 560 ? "near" : d > 1450 ? "far" : "mid";
+      const lod = d < 675 ? "near" : d > 1000 ? "far" : "mid";
       if (n.__lod === lod) continue;
       n.__lod = lod;
       const obj = objects.get(n.id);
@@ -6808,17 +7615,22 @@
         if (dustTick(now)) active = true;
         keepRunning = active;
       } else {
+        if (cameraFlight) updateCamera3D(now);
+        if (orbit) drawOrbit(now);
         updateEntrance(now);
         autoOrbit(now, dt);
         animateSpins(now);
         updateHealthPulse(now);
-        updateClusterPositions(now);
+        if (!orbit) updateClusterPositions(now);
         if (state.playing && state.view === "timeline") advanceTimeline(dt);
+        syncStarBatches();
         if (firstFrameMs == null && entranceEpoch && now - entranceEpoch > 50) {
           firstFrameMs = now - navStart;
         }
-        if (labelsActive()) updateLabels();
-        updateLod(now);
+        if (!orbit) {
+          if (labelsActive()) updateLabels();
+          updateLod(now);
+        }
         dustTick(now);
         keepRunning = true;
       }
@@ -6837,13 +7649,16 @@
   }
 
   function cleanupGalaxy() {
+    ++scopeToken;
+    hideOrbit();
+    galaxyReturn = null;
+    clearInterval(fullLoadTimer);
     alive = false;
     loopActive = false;
     if (loopHandle) cancelAnimationFrame(loopHandle);
     loopHandle = 0;
     if (pickFrame) cancelAnimationFrame(pickFrame);
     if (twoD && twoD.pickFrame) cancelAnimationFrame(twoD.pickFrame);
-    clearInterval(fullLoadTimer);
     twoD = null;
     clearTimeout(toastTimer);
     closeDialog(null);
@@ -6877,12 +7692,44 @@
     const width = Math.max(280, Math.round(host.clientWidth || window.innerWidth));
     const height = Math.max(280, Math.round(host.clientHeight || window.innerHeight));
     if (Math.round(graph.width() || 0) !== width || Math.round(graph.height() || 0) !== height) {
+      if (orbit && graph.height() > 0 && graph.height() !== height) {
+        const target = graph.controls().target;
+        graph.camera().position.sub(target).multiplyScalar(height / graph.height()).add(target);
+      }
       graph.width(width).height(height);
     }
   }
 
+  function updateEmptyScene() {
+    const empty = $("emptyGalaxy");
+    const timeline = state.view === "timeline";
+    empty.hidden = !!scope?.nodes.some(n => timeline ? n.layer === 3 : n.layer >= 2);
+    empty.textContent = timeline ? "还没有可播放的记忆点" : "这个群还没有记忆，换个群看看";
+    $("playBtn").disabled = $("tlRange").disabled = timeline && !empty.hidden;
+  }
+
+  function setMobileSearch(show) {
+    $("chrome").classList.toggle("searching", show);
+    $("mobileSearch").setAttribute("aria-expanded", String(show));
+    if (show) searchInput.focus();
+    syncChromeHeight();
+  }
+
   function bindChrome() {
     bindDialog();
+    $("sheetToggle").addEventListener("click", () => collapseSheet(!drawer.classList.contains("folded")));
+    $("returnGalaxy").addEventListener("click", clearSelection);
+    $("fitOrbit").addEventListener("click", resetCamera);
+    $("mobileSearch").addEventListener("click", () => setMobileSearch(!$("chrome").classList.contains("searching")));
+    $("searchFull").addEventListener("click", async () => {
+      if (await loadFullGraph()) { rerunSearch(); focusFirstMatch(); }
+    });
+    $("orbitPage").addEventListener("click", () => {
+      if (!orbit) return;
+      selectSatellite(orbit.star);
+      orbit.page = (orbit.page + 1) % orbit.pages;
+      layoutOrbit();
+    });
     document.querySelectorAll(".view-tab").forEach((btn) => {
       btn.addEventListener("click", () => setView(btn.dataset.view));
     });
@@ -6990,6 +7837,7 @@
     }
     searchInput.addEventListener("input", rerunSearch);
     searchInput.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "Enter") focusFirstMatch();
       if (ev.key === "Escape") { searchInput.value = ""; rerunSearch(); searchInput.blur(); }
     });
@@ -7022,10 +7870,12 @@
     const graphHost = $("graph");
     if (graphHost) {
       graphHost.addEventListener("pointerdown", () => {
+        cameraFlight = null;
         lastInteraction = performance.now();
         if (state.view === "focus") $("focusGuide").classList.remove("show");
       });
       graphHost.addEventListener("wheel", () => {
+        cameraFlight = null;
         lastInteraction = performance.now();
       }, { passive: true });
     }
@@ -7036,6 +7886,7 @@
         syncGraphSize();
         if (is2DMode()) {
           sync2DSize();
+          if (twoD && state.view === "timeline" && scope?.__timelineAxis?.narrow !== (twoD.width <= 760)) setup2DTimelineLayout();
           if (twoD) { schedule2DRender(); labelsDirty = true; }
         }
         syncChromeHeight();
@@ -7043,6 +7894,7 @@
       }, 120);
     });
     window.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
       const nodeListModal = $("nodeListModal");
       if (nodeListModal && !nodeListModal.hidden) {
         if (ev.key === "Escape") { ev.preventDefault(); closeNodeList(); }
@@ -7058,6 +7910,8 @@
         if (ev.key === "Enter" && ev.target === $("gModalOk")) { ev.preventDefault(); $("gModalOk").click(); }
         return;
       }
+      if (ev.defaultPrevented || ev.altKey || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.target.isContentEditable
+          || ev.target.closest?.("input, textarea, select, [role=textbox]")) return;
       if (ev.key === "Escape") {
         if ($("pickMenu").classList.contains("open")) { closePickMenu(); return; }
         if ($("scopePop").classList.contains("open")) { closePicker(); return; }
@@ -7070,9 +7924,11 @@
     });
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
+        graph?.pauseAnimation?.();
         if (loopHandle) { cancelAnimationFrame(loopHandle); loopHandle = 0; }
         loopActive = false;
       } else if (alive) {
+        graph?.resumeAnimation?.();
         wakeLoop();
       }
     });
@@ -7178,6 +8034,7 @@
     if (hopParam === "1" || hopParam === "2" || hopParam === "all") state.focusHops = hopParam;
 
     reducedMotion = prefersReducedMotion();
+    if (readStore("wxbot-theme") === "light") document.documentElement.dataset.theme = "light";
     loadOrbitPreference();
     loadModePreference();
     loadLayoutPreference();
@@ -7229,6 +8086,7 @@
     updateToolsToggle();
     bindChrome();
     updateThemeButton();
+    paintNebula();
     setupDust();
     renderScopePicker();
     updateScopeTrigger();
@@ -7283,8 +8141,8 @@
       selectNode,
       openEdgeDetail,
       clearSelection,
-      closeDrawer: () => drawer.classList.remove("open"),
-      openDrawer: () => { if (state.selectedId) { renderDetail(nodeById.get(state.selectedId)); drawer.classList.add("open"); } },
+      closeDrawer: () => { drawer.classList.remove("open"); refreshScene(); },
+      openDrawer: () => { if (state.selectedId) { renderDetail(nodeById.get(state.selectedId)); drawer.classList.add("open"); refreshScene(); } },
       setHover: (id) => { state.hoverId = id; state.hoverEdge = null; applyVisuals(); },
       setQuery: (q) => { searchInput.value = q; rerunSearch(); },
       pick: (x, y) => (is2DMode() ? collectCandidates2D(x, y) : collectCandidates(x, y)),

@@ -38,7 +38,7 @@ from .model import (
     clean_list,
     limit_runes,
 )
-from .resolve import group_keys, is_strong_key, resolve_groups
+from .resolve import group_keys, is_prefixed_wxid, is_strong_key, resolve_groups
 from .store import EntityLimitError
 
 DIGEST_WORKERS = 3
@@ -304,33 +304,72 @@ def archive_subject_id(entry: Any) -> str:
     return ""
 
 
+def _person_matches_subject_id(entry: Any, subject_id: str) -> bool:
+    subject = (subject_id or "").strip().casefold()
+    if not subject:
+        return False
+    for value in list(entry.keys) + list(entry.aliases):
+        text = (value or "").strip()
+        if text and text.casefold() == subject:
+            return True
+    return False
+
+
+def _entry_has_no_strong_key(entry: Any) -> bool:
+    if archive_subject_id(entry):
+        return False
+    return not any(is_strong_key(key) for key in entry.keys)
+
+
+def _existing_allowed(group: Group, existing: Any) -> bool:
+    if group.type != "person":
+        return True
+    if existing.type != "person":
+        return False
+    if (group.subject_id or "").strip():
+        return _person_matches_subject_id(existing, group.subject_id)
+    return _entry_has_no_strong_key(existing)
+
+
 def _find_existing(group: Group, entries: list[Any]) -> Any:
-    if group.type == "person" and group.subject_id:
-        for entry in entries:
-            if entry.type != "person":
-                continue
-            for alias in entry.aliases:
-                if alias.strip().lower() == group.subject_id.strip().lower():
+    if group.type == "person":
+        if (group.subject_id or "").strip():
+            for entry in entries:
+                if entry.type != "person":
+                    continue
+                if _person_matches_subject_id(entry, group.subject_id):
                     return entry
+            return None
+        keys = {
+            compact_key(name)
+            for name in [group.name] + list(group.aliases)
+            if compact_key(name)
+        }
+        candidates = [
+            entry
+            for entry in entries
+            if entry.type == "person" and _entry_has_no_strong_key(entry)
+        ]
+        # 同名多个候选时优先 keys 为空的实体。
+        candidates.sort(key=lambda entry: (1 if entry.keys else 0, entry.id))
+        for entry in candidates:
+            if compact_key(entry.name) in keys:
+                return entry
+        for entry in candidates:
+            if any(compact_key(alias) in keys for alias in entry.aliases):
+                return entry
+        return None
+
     keys = {
         compact_key(name)
         for name in [group.name] + list(group.aliases)
         if compact_key(name)
     }
-
-    def eligible(entry: Any) -> bool:
-        if entry.type != group.type:
-            return False
-        if group.type != "person" or not group.subject_id:
-            return True
-        entry_id = archive_subject_id(entry)
-        return not entry_id or entry_id.lower() == group.subject_id.lower()
-
     for entry in entries:
-        if eligible(entry) and compact_key(entry.name) in keys:
+        if entry.type == group.type and compact_key(entry.name) in keys:
             return entry
     for entry in entries:
-        if not eligible(entry):
+        if entry.type != group.type:
             continue
         if any(compact_key(alias) in keys for alias in entry.aliases):
             return entry
@@ -342,6 +381,8 @@ def attach_existing(groups: list[Group], entries: list[Any]) -> int:
     matched = 0
     for group in groups:
         existing = by_id.get(group.resolved_id) if group.resolved_id else None
+        if existing is not None and not _existing_allowed(group, existing):
+            existing = None
         if existing is None:
             existing = _find_existing(group, entries)
         if existing is None:
@@ -349,9 +390,14 @@ def attach_existing(groups: list[Group], entries: list[Any]) -> int:
         group.existing = existing
         group.type = existing.type
         group.name = existing.name
-        if not group.subject_id and existing.type == "person":
-            group.subject_id = archive_subject_id(existing)
-        group.aliases = merge_list(group.aliases, existing.aliases)
+        group.aliases = merge_list(
+            group.aliases,
+            [
+                alias
+                for alias in existing.aliases
+                if not is_strong_key(alias) and not is_prefixed_wxid(alias)
+            ],
+        )
         group.aliases = remove_string(group.aliases, group.name)
         matched += 1
     return matched
@@ -366,6 +412,37 @@ def eligible(group: Group) -> bool:
 
 
 # ---------------------------------------------------------------- 合并
+
+
+def sanitize_person_identity(
+    subject_id: str, keys: list[str], aliases: list[str]
+) -> tuple[list[str], list[str]]:
+    """person 实体清洗：强 key 只能等于 subject_id，别名不带他人 wxid。"""
+    subject = (subject_id or "").strip()
+    subject_lower = subject.lower() if subject and is_strong_key(subject) else ""
+    cleaned_keys: list[str] = []
+    for key in keys or []:
+        value = (key or "").strip()
+        if not value:
+            continue
+        if is_strong_key(value):
+            if subject_lower and value.lower() == subject_lower:
+                cleaned_keys = add_unique(cleaned_keys, value)
+            continue
+        cleaned_keys = add_unique(cleaned_keys, value)
+    cleaned_aliases: list[str] = []
+    for alias in aliases or []:
+        value = (alias or "").strip()
+        if not value:
+            continue
+        if is_prefixed_wxid(value):
+            continue
+        if is_strong_key(value):
+            if subject_lower and value.lower() == subject_lower:
+                cleaned_aliases = add_unique(cleaned_aliases, value)
+            continue
+        cleaned_aliases = add_unique(cleaned_aliases, value)
+    return cleaned_keys, cleaned_aliases
 
 
 def filter_person_aliases(
@@ -386,7 +463,17 @@ def filter_person_aliases(
     add(group.subject_id)
     for name in members.get(group.subject_id, []):
         add(name)
-    return [alias for alias in aliases if compact_key(alias) in allowed]
+    subject_lower = (group.subject_id or "").strip().lower()
+    result: list[str] = []
+    for alias in aliases:
+        if compact_key(alias) not in allowed:
+            continue
+        if is_prefixed_wxid(alias):
+            continue
+        if is_strong_key(alias) and alias.strip().lower() != subject_lower:
+            continue
+        result.append(alias)
+    return result
 
 
 def apply_entity(
@@ -416,6 +503,10 @@ def apply_entity(
         entity.existing = [group.existing]
     entity.aliases = filter_person_aliases(entity.aliases, group, members)
     entity.aliases = remove_string(entity.aliases, entity.name)
+    if entity.type == "person":
+        entity.keys, entity.aliases = sanitize_person_identity(
+            entity.subject_id, entity.keys, entity.aliases
+        )
     entity.participants = merge_list(entity.participants, group.participants)
     return entity
 
@@ -595,6 +686,12 @@ def merge_entities(entities: list[DigestEntity]) -> tuple[list[DigestEntity], in
                 continue
             kept.append(alias)
         item.aliases = kept
+    for item in result:
+        if item.type == "person":
+            item.keys, item.aliases = sanitize_person_identity(
+                item.subject_id, item.keys, item.aliases
+            )
+            item.aliases = remove_string(item.aliases, item.name)
     result.sort(key=lambda item: (item.type, item.name))
     return result, merged
 
@@ -641,6 +738,26 @@ class DigestRunner:
             lock = asyncio.Lock()
             self._locks[scope] = lock
         return lock
+
+    def _warn_conflicting_person_keys(
+        self, scope: str, entry_id: str, name: str, keys: list[str]
+    ) -> None:
+        strong: list[str] = []
+        for key in keys or []:
+            value = (key or "").strip()
+            if not is_strong_key(value):
+                continue
+            if any(existing.lower() == value.lower() for existing in strong):
+                continue
+            strong.append(value)
+        if len(strong) > 1:
+            self.logger.warning(
+                "memory digest person entity has multiple strong keys scope=%s id=%s name=%s keys=%s",
+                scope,
+                entry_id,
+                name,
+                ",".join(strong),
+            )
 
     async def run_day(self, day: date, *, force: bool = False) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
@@ -740,6 +857,10 @@ class DigestRunner:
         link_ids: set[str] = set()
         for entity in entities:
             entity_id = entity.resolved_id.strip() or new_id()
+            if entity.type == "person":
+                self._warn_conflicting_person_keys(
+                    scope, entity_id, entity.name, entity.keys
+                )
             try:
                 entry = await asyncio.to_thread(
                     self.store.write_memory,
@@ -775,6 +896,10 @@ class DigestRunner:
                 )
                 stage_failed = True
                 continue
+            if entry.type == "person":
+                self._warn_conflicting_person_keys(
+                    scope, entry.id, entry.name, entry.keys
+                )
             written += 1
             link_ids.add(entry.id)
             links[link_key(entry.type, entry.name)] = entry.id

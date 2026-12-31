@@ -28,8 +28,14 @@ def is_strong_key(value: str) -> bool:
     )
 
 
+def is_prefixed_wxid(value: str) -> bool:
+    """形如 ``wechat:default/wxid_…`` 的带前缀 wxid 别名。"""
+    lower = (value or "").strip().lower()
+    return "wxid_" in lower and not lower.startswith("wxid_")
+
+
 def group_keys(group: Any) -> list[str]:
-    """从对象名/别名/SubjectID 里挑出强 key。"""
+    """从对象名/别名/SubjectID 里挑出强 key；person 只认 subject_id。"""
     keys: list[str] = []
 
     def add(value: str) -> None:
@@ -40,7 +46,20 @@ def group_keys(group: Any) -> list[str]:
             return
         keys.append(value)
 
-    add(getattr(group, "subject_id", ""))
+    subject_id = (getattr(group, "subject_id", "") or "").strip()
+    add(subject_id)
+    if (getattr(group, "type", "") or "").strip().lower() == "person":
+        # person 的强 key 只能是 subject_id：只接受与 subject_id 相同的值。
+        subject_lower = subject_id.lower()
+        if subject_lower:
+            name = (getattr(group, "name", "") or "").strip()
+            if name.lower() == subject_lower:
+                add(name)
+            for alias in getattr(group, "aliases", []) or []:
+                if (alias or "").strip().lower() == subject_lower:
+                    add(alias)
+        return keys
+
     add(getattr(group, "name", ""))
     for alias in getattr(group, "aliases", []) or []:
         add(alias)

@@ -10,3 +10,6 @@ wxid_abc123
 wxid_xxx
 wxid_a
 wxid_b
+wxid_third
+wxid_alias
+wxid_c

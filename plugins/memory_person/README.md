@@ -19,12 +19,13 @@ AstrBot「记忆」插件：读取 [`message_archive`](../message_archive/README
 - **检索与引导**：默认不注入条目，只给工具和系统提示引导；`inject_count > 0` 时才会在每轮
   请求前检索并注入，`inject_budget_chars` 控制字符预算。
 - **管理页**：`views/memory/index.html` 提供 scope 列表与开关、搜索、编辑正文、归档/恢复、
-  永久删除、修订回滚、合并、复核与挂靠。
+  永久删除、修订回滚、合并、复核与挂靠；展开条目可查看关联档案预览，并可直接在星系中定位。
 - **记忆星系**：`views/memory/galaxy.html` 以 three.js + 3d-force-graph 展示会话内的实体、
   记忆点与关系边，支持星系/聚焦/时间线/健康四个视图；默认概览（可加载完整图谱）、
   1/2 跳聚焦子图、聚类折叠、节点列表、独立 Canvas 2D 视图与社区分区布局；顶部筛选/工具条
   默认折叠并记忆状态，L3 详情中的参与者 chip 可直接定位并打开对应人物档案，2D 时间线采用
-  连续时间带与自适应日期轴。前端库已放在 `assets/vendor/`，不依赖公网 CDN。
+  连续时间带与自适应日期轴；2D/3D 均支持人物轨道、记忆点分页与连续时间线播放，手机上
+  点选密集轨道时星点本体优先于重叠文字。星盘插图、背景与前端库都随插件打包，不依赖公网 CDN。
 - **旧数据导入**：支持导入旧版 markdown 记忆快照（`memory/importer.py` 与 `tools/` 下的导入工具）。
 
 ## 目录
@@ -67,6 +68,8 @@ plugins/memory_person/
 │   ├── app.js
 │   ├── galaxy.html         # 3D 记忆星系页（参考 wx-bot 交互并适配插件接口）
 │   ├── assets/
+│   │   ├── admin-nebula.jpg
+│   │   ├── admin-observatory.svg
 │   │   ├── memory-admin.css
 │   │   ├── memory-galaxy.js
 │   │   ├── memory-galaxy.css
@@ -122,7 +125,7 @@ plugins/memory_person/
 - 附件：读取 `attachments[i].archive_path`（归档内绝对路径）；旧记录缺该字段或为空串时回退
   组件原 `path` 仅作兼容，不保证原路径仍存在。`message_archive` 0.4.x 起不再代管
   `forward_records` 转发索引目录，本插件也不消费该目录。
-- 兼容版本：`memory_person 0.9.0` ↔ `message_archive 0.4.5`（以及更早的 0.2.x / 0.1.0
+- 兼容版本：`memory_person 0.10.1` ↔ `message_archive 0.4.5`（以及更早的 0.2.x / 0.1.0
   归档记录：缺 `attachments` / `archive_*` / `group_name` / `raw_event` / `archive_event`
   字段时正常降级）。
 
@@ -154,6 +157,14 @@ plugins/memory_person/
   旧 UMO 数据按逻辑会话等价回退读取并幂等迁移）；审查修复与后端优化（索引/摘要/消息读取
   缓存、复核与去重边界）；预览服务写操作的隔离持久化覆盖层（草稿覆盖层、TTL、损坏降级）；
   管理页/星系前端性能优化与页内对话框统一。
+- 0.10.0：深空版管理页与记忆星系。管理页新增星盘和关联档案预览，可直接在星系中定位条目；
+  2D/3D 星系支持人物轨道、记忆点分页和连续时间线播放，手机上点选密集轨道时星点本体优先于
+  重叠文字。沿用现有接口、配置和数据格式。
+- 0.10.1：每日提取防混合加固：person 实体只认 `subject_id` 作为强 key，别名中的其他 wxid
+  （含 `wechat:default/wxid_…` 前缀形式）不再提升为强 key；挂已有档案时，有 `subject_id`
+  只按精确相等匹配（含 QQ 数字号），无 `subject_id` 只挂无强 key 的实体且不继承 `subject_id`；
+  写入与合并前统一清洗 person 的 keys/aliases，保证单强 key 不变量，冲突强 key 会被丢弃并
+  记录 warning。
 
 ## 配置项
 
@@ -391,8 +402,8 @@ views:
     icon: views/memory/icon.svg
 ```
 
-- 管理页 `index.html`：scope 列表与开关、搜索（名称/摘要/正文/标签）、正文编辑、
-  归档/恢复、永久删除、最近修订回滚、合并与复核；
+- 管理页 `index.html`：scope 列表与开关、搜索（名称/摘要/正文/标签）、筛选、分页、正文编辑、
+  归档/恢复、永久删除、最近修订回滚、合并与复核；展开条目可查看关联星盘并「在星系中定位」；
 - 星系页 `galaxy.html`：基于 three.js / 3d-force-graph 与独立 Canvas 2D 渲染器的记忆星系，
   交互与数据形态参考 `wx-bot` 的星系控制台并适配为 AstrBot 插件页：
   - 直接加载本地 `assets/vendor/` 下的库，不依赖公网 CDN；
@@ -401,6 +412,8 @@ views:
   - 支持星系/聚焦/时间线/健康四个视图、搜索、类型过滤、悬停一跳邻域、节点详情抽屉与审核队列；
   - 支持 3D/2D 切换、自由布局/社区分区布局、1/2 跳聚焦子图、聚类折叠（按聚类/按类型）、
     节点列表、近期时间过滤与边显示策略；管理页列表/详情提供「在星系中定位」深链；
+  - 2D/3D 均支持人物轨道、记忆点分页与连续时间线播放（2D 沿横轴、3D 沿 Z 轴展示日期），
+    手机上点选密集轨道时星点本体优先于重叠文字；星盘插图与背景随插件打包；
   - 管理页与星系页的确认/输入均使用页内对话框，不依赖 `window.confirm` / `window.prompt`；
   - 前端把旧控制台路径（`/api/memory/graph`、`/memory/*`）映射到插件 API 前缀；
     在 AstrBot sandbox iframe 中通过 `window.AstrBotPluginView` bridge 调接口，直接打开
@@ -465,6 +478,17 @@ $env:ASTRBOT_SOURCE_ROOT = "C:\path\to\AstrBot"
 python -m pytest plugins/memory_person/tests -q
 ```
 
+浏览器回归（可选，需要 Node.js、Playwright 与本机 Chromium）在 `plugins/memory_person` 下执行：
+
+```powershell
+node tests/admin_browser.cjs
+```
+
+该脚本会自动启动临时合成数据服务检查管理页。星系交互测试请在一个终端执行
+`python tools/preview_galaxy.py --host 127.0.0.1 --port 8765 --no-persist`，在另一终端执行
+`node tests/galaxy_interactions.cjs http://127.0.0.1:8765`，完成后按 Ctrl+C 关闭临时服务。
+两套浏览器测试均使用合成数据，请勿指向真实快照或生产环境。
+
 覆盖：导入器（计数、字段保留、幂等、畸形 `.index.json`、缺/坏 revision、空目录、scope 映射、
 三种未映射策略、重复映射、目标在源内、dry-run、坏条目）；检索（中文、空查询、超长查询、AND、
 bigram、排序、归档/墓碑、越权 scope、跨会话、结果裁剪、`memory_get` 截断）；scope 解析；
@@ -480,7 +504,9 @@ unique_session / 稳定键等价匹配、新旧数据共存同 ID 优先、迁�
 消息别名合并去重、StateStore 旧键规范化、管理页/星系页归并与 `aliases`、
 `scope_mode=umo` 保持旧行为）；后端优化（索引/摘要/消息读取缓存、复核与去重边界）、
 预览写操作持久化（覆盖层隔离、TTL、损坏降级、快照只读）、页内对话框回归、
-前端性能约束（星系按需加载 3D、渲染与交互）；插件加载与工具调用。测试数据全部为合成值。
+前端性能约束（星系按需加载 3D、渲染与交互）；person 实体单强 key 不变量与每日提取防混合加固
+（`subject_id` 精确挂档、别名过滤、写入/合并清洗，见 `tests/test_digest_hardening.py`）；
+插件加载与工具调用。测试数据全部为合成值。
 
 ## 设计说明
 

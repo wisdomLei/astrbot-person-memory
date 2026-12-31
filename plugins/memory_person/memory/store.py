@@ -29,6 +29,7 @@ from pathlib import Path
 from .frontmatter import FrontmatterError, decode_entry, encode_entry
 from .ids import new_id
 from .index import ScopeIndex
+from .resolve import is_prefixed_wxid, is_strong_key
 from .scope import (
     SCOPE_MODE_CANONICAL,
     SCOPE_MODE_UMO,
@@ -738,6 +739,8 @@ class MemoryStore:
                     entry.summary = existing.summary
                 if not entry.content:
                     entry.content = existing.content
+            if entry.type == "person":
+                self._sanitize_person_entry(scope, entry, existing)
         else:
             if not entry.id:
                 entry.id = f"pt-{now.astimezone(UTC).strftime('%Y%m%d')}-{new_id()[:12]}"
@@ -747,6 +750,36 @@ class MemoryStore:
 
         entry.path = str(path)
         return self.write_entry(scope, entry, keep_revision=keep_revision)
+
+    def _sanitize_person_entry(
+        self, scope: str, entry: Entry, existing: Entry | None
+    ) -> None:
+        """person 实体不变量：至多一个强 key，别名不带他人 wxid。"""
+        subject_key = ""
+        if existing is not None:
+            existing_strong = _strong_keys(list(existing.keys)) or _strong_keys(
+                list(existing.aliases)
+            )
+            if existing_strong:
+                subject_key = existing_strong[0]
+        if not subject_key:
+            input_strong = _strong_keys(list(entry.keys))
+            if input_strong:
+                subject_key = input_strong[0]
+        keys, aliases, dropped = _clean_person_identity(
+            entry.keys, entry.aliases, subject_key
+        )
+        entry.keys = keys
+        entry.aliases = aliases
+        if dropped:
+            logger.warning(
+                "memory_person: 丢弃 person 实体冲突强 key scope=%s id=%s name=%s kept=%s dropped=%s",
+                scope,
+                entry.id,
+                entry.name,
+                subject_key or "(none)",
+                ",".join(dropped),
+            )
 
     def _count_entities(self, scope: str) -> int:
         directory = self.scope_path(scope) / "entities"
@@ -1235,6 +1268,57 @@ def _union(first: list[str], second: list[str]) -> list[str]:
             seen.add(value)
             result.append(value)
     return result
+
+
+def _strong_keys(values: list[str]) -> list[str]:
+    result: list[str] = []
+    for value in values or []:
+        text = (value or "").strip()
+        if not text or not is_strong_key(text):
+            continue
+        if any(existing.lower() == text.lower() for existing in result):
+            continue
+        result.append(text)
+    return result
+
+
+def _clean_person_identity(
+    keys: list[str], aliases: list[str], subject_key: str
+) -> tuple[list[str], list[str], list[str]]:
+    """按主强 key 清洗 person 的 keys/aliases；返回被丢弃的强 key。"""
+    subject_lower = (subject_key or "").strip().lower()
+    dropped: list[str] = []
+    cleaned_keys: list[str] = []
+    for key in keys or []:
+        text = (key or "").strip()
+        if not text:
+            continue
+        if is_strong_key(text):
+            if subject_lower and text.lower() == subject_lower:
+                if text not in cleaned_keys:
+                    cleaned_keys.append(text)
+            else:
+                dropped.append(text)
+            continue
+        if text not in cleaned_keys:
+            cleaned_keys.append(text)
+    cleaned_aliases: list[str] = []
+    for alias in aliases or []:
+        text = (alias or "").strip()
+        if not text:
+            continue
+        if is_prefixed_wxid(text):
+            continue
+        if is_strong_key(text):
+            if subject_lower and text.lower() == subject_lower:
+                if text not in cleaned_aliases:
+                    cleaned_aliases.append(text)
+            else:
+                dropped.append(text)
+            continue
+        if text not in cleaned_aliases:
+            cleaned_aliases.append(text)
+    return cleaned_keys, cleaned_aliases, dropped
 
 
 def _merge_relations(existing: list[Relation], extra: list[Relation]) -> list[Relation]:
