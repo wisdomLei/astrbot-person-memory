@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -67,7 +68,62 @@ from .model import (
 
 REVISION_STAMP = "%Y%m%dT%H%M%S"
 
+# 旧 scope 目录（等价别名）完整迁移到稳定逻辑键目录后写入目标目录的标记。
+# 读取时若旧目录内容指纹仍与标记一致（只 stat 不读正文），就不再重读旧目录；
+# 文件增删改都会让指纹失配，自动回退到合并读取，保证不漏读。
+LEGACY_MARKER_FILENAME = ".legacy-migrated.json"
+LEGACY_MARKER_VERSION = 1
+ENTRY_SUBDIRS = ("entities", "points")
+AUX_SUBDIRS = ("revisions", "extract")
+
 logger = logging.getLogger("memory_person.store")
+
+
+def _subdirs_signature(scope_dir: Path, subdirs: tuple[str, ...]) -> dict:
+    """目录内容指纹：相对路径 + 大小 + mtime，只 stat 不读正文。"""
+    digest = hashlib.sha256()
+    files = 0
+    base = str(scope_dir)
+    for sub in subdirs:
+        directory = scope_dir / sub
+        if not directory.is_dir():
+            continue
+        stack = [str(directory)]
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as iterator:
+                    entries = sorted(iterator, key=lambda item: item.name)
+            except OSError:
+                continue
+            for item in entries:
+                try:
+                    if item.is_dir(follow_symlinks=False):
+                        stack.append(item.path)
+                        continue
+                    if not item.is_file(follow_symlinks=False):
+                        continue
+                    info = item.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                relative = item.path[len(base) :].lstrip("\\/").replace(os.sep, "/")
+                digest.update(
+                    f"{relative}\t{info.st_size}\t{info.st_mtime_ns}\n".encode("utf-8")
+                )
+                files += 1
+    return {"files": files, "sha256": digest.hexdigest()}
+
+
+def _count_scope_entry_files(scope_dir: Path) -> int:
+    """统计一个 scope 目录下 entities/points 的 .md 文件数（只遍历不读正文）。"""
+    total = 0
+    for sub in ENTRY_SUBDIRS:
+        directory = scope_dir / sub
+        if not directory.is_dir():
+            continue
+        for _, _, names in os.walk(directory):
+            total += sum(1 for name in names if name.endswith(".md"))
+    return total
 
 # 同一进程里可能有多个 MemoryStore 指向同一个根目录（测试、管理页与摘要可能
 # 各建一个实例）：版本号按解析后的根目录共享，任一份写入都会让所有实例的
@@ -216,17 +272,34 @@ class MemoryStore:
         """幂等把等价旧 scope 的条目/修订/天标记复制到 ``scope``。
 
         保留旧目录不删除，目标已存在的条目/修订/标记一律跳过（新数据优先）；
-        重复执行不会产生重复文件或覆盖新数据。
+        重复执行不会产生重复文件或覆盖新数据。全部复制完成后在目标目录写
+        ``.legacy-migrated.json``（含各旧目录内容指纹）；旧目录指纹未变时，
+        再次迁移与读取都直接跳过旧目录。
         """
         scope = (scope or "").strip()
         if not scope:
             raise StoreError("memory scope is empty")
         aliases = [item for item in self.equivalent_scopes(scope) if item != scope]
+        migrated = self._valid_migrated_aliases(scope)
+        if aliases and migrated is not None and set(aliases) <= set(migrated):
+            return {
+                "scope": scope,
+                "aliases": aliases,
+                "copied": 0,
+                "skipped": sum(
+                    int(record.get("entries", 0)) for record in migrated.values()
+                ),
+                "revisions": 0,
+                "extract": 0,
+            }
         copied = skipped = revisions = extract = 0
+        processed: dict[str, int] = {}
+        read_failed = False
         for alias in aliases:
             alias_dir = self.scope_path(alias)
             if not alias_dir.is_dir():
                 continue
+            processed_alias = 0
             for sub, kind in (("entities", KIND_ENTITY), ("points", KIND_POINT)):
                 directory = alias_dir / sub
                 if not directory.is_dir():
@@ -234,9 +307,24 @@ class MemoryStore:
                 for path in sorted(directory.rglob("*.md")):
                     if not path.is_file():
                         continue
-                    entry = self._read_file(path, alias)
-                    if entry is None or entry.kind != kind:
+                    try:
+                        raw = path.read_bytes()
+                    except OSError:
+                        # 读失败时不写迁移标记，避免下次跳过而永久漏掉这条。
+                        read_failed = True
                         continue
+                    try:
+                        entry = decode_entry(raw, strict=False)
+                    except FrontmatterError:
+                        continue
+                    if entry.kind not in KINDS or (entry.scope and entry.scope != alias):
+                        continue
+                    entry.scope = alias
+                    if not entry.id:
+                        entry.id = path.stem
+                    if entry.kind != kind:
+                        continue
+                    processed_alias += 1
                     target_path = self._entry_path(scope, entry)
                     if target_path.exists():
                         skipped += 1
@@ -245,6 +333,7 @@ class MemoryStore:
                     entry.path = str(target_path)
                     _atomic_write(target_path, encode_entry(entry))
                     copied += 1
+            processed[alias] = processed_alias
             revision_dir = alias_dir / "revisions"
             if revision_dir.is_dir():
                 for path in sorted(revision_dir.iterdir()):
@@ -270,6 +359,8 @@ class MemoryStore:
                         continue
                     _atomic_write(target_path, path.read_bytes())
                     extract += 1
+        if aliases and not read_failed:
+            self._write_legacy_marker(scope, aliases, processed)
         if copied or revisions or extract:
             self._bump(scope)
         return {
@@ -280,6 +371,116 @@ class MemoryStore:
             "revisions": revisions,
             "extract": extract,
         }
+
+    def _write_legacy_marker(
+        self, scope: str, aliases: list[str], processed: dict[str, int]
+    ) -> None:
+        records: dict[str, dict] = {}
+        for alias in aliases:
+            alias_dir = self.scope_path(alias)
+            if not alias_dir.is_dir():
+                continue
+            record = _subdirs_signature(alias_dir, ENTRY_SUBDIRS)
+            record["aux"] = _subdirs_signature(alias_dir, AUX_SUBDIRS)
+            record["entries"] = int(processed.get(alias, 0))
+            records[alias] = record
+        payload = {
+            "version": LEGACY_MARKER_VERSION,
+            "target": scope,
+            "written_at": format_time(utc_now()),
+            "target_entries": _count_scope_entry_files(self.scope_path(scope)),
+            "aliases": records,
+        }
+        try:
+            _atomic_write(
+                self.scope_path(scope) / LEGACY_MARKER_FILENAME,
+                json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
+            )
+        except OSError as exc:
+            logger.warning(
+                "memory_person: 写入旧 scope 迁移标记失败 scope=%s error=%s",
+                scope,
+                exc,
+            )
+
+    def _valid_migrated_aliases(
+        self, target_scope: str, *, include_aux: bool = True
+    ) -> dict[str, dict] | None:
+        """目标目录迁移标记中仍与旧目录现状一致的别名记录；不可信返回 None。
+
+        ``include_aux=False`` 时只校验条目目录（entities/points），用于读取路径
+        跳过旧目录；``include_aux=True`` 还会校验 revisions/extract，用于迁移
+        幂等早退。
+        """
+        path = self.scope_path(target_scope) / LEGACY_MARKER_FILENAME
+        try:
+            marker = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if (
+            not isinstance(marker, dict)
+            or marker.get("version") != LEGACY_MARKER_VERSION
+            or marker.get("target") != target_scope
+            or not isinstance(marker.get("aliases"), dict)
+        ):
+            return None
+        recorded_target = marker.get("target_entries")
+        if isinstance(recorded_target, int):
+            # 目标目录条目数比迁移完成时少（例如被外部删了文件）：不再跳过旧目录。
+            if _count_scope_entry_files(self.scope_path(target_scope)) < recorded_target:
+                return None
+        result: dict[str, dict] = {}
+        for alias, record in marker["aliases"].items():
+            if not isinstance(alias, str) or not alias.strip() or not isinstance(record, dict):
+                return None
+            alias_dir = self.scope_path(alias)
+            if not alias_dir.is_dir():
+                continue
+            current = _subdirs_signature(alias_dir, ENTRY_SUBDIRS)
+            if (
+                current["files"] != record.get("files")
+                or current["sha256"] != record.get("sha256")
+            ):
+                return None
+            if include_aux:
+                aux = record.get("aux")
+                if not isinstance(aux, dict):
+                    return None
+                current_aux = _subdirs_signature(alias_dir, AUX_SUBDIRS)
+                if (
+                    current_aux["files"] != aux.get("files")
+                    or current_aux["sha256"] != aux.get("sha256")
+                ):
+                    return None
+            result[alias] = record
+        return result
+
+    def _skipped_alias_scopes(self, scope: str, actual_scopes: list[str]) -> set[str]:
+        """可跳过的等价旧目录：已被可信标记证明完整迁移进某个稳定目标目录。
+
+        只对「请求的 scope 本身就是带可信标记的稳定目标目录」生效；用旧 UMO 等
+        别名键读取时保持原来的合并与优先级语义（同 id 仍按请求键的目录优先）。
+        """
+        actual_set = set(actual_scopes)
+        protected: set[str] = set()
+        states: list[dict[str, dict]] = []
+        for candidate in actual_scopes:
+            # 只认稳定逻辑键目录上的标记，避免等价目录互相跳过。
+            if canonical_scope_key(candidate) != candidate:
+                continue
+            state = self._valid_migrated_aliases(candidate, include_aux=False)
+            if state is None:
+                continue
+            protected.add(candidate)
+            states.append(state)
+        if (scope or "").strip() not in protected:
+            return set()
+        skipped: set[str] = set()
+        for state in states:
+            for alias in state:
+                if alias in actual_set and alias not in protected:
+                    skipped.add(alias)
+        return skipped
 
     @_synchronized
     def migrate_all_aliases(self) -> dict:
@@ -309,11 +510,8 @@ class MemoryStore:
                 self._versions[scope] = 0
             return self._versions[scope]
 
-    @_synchronized
-    def _bump(self, scope: str) -> None:
-        scope = (scope or "").strip()
-        if not scope:
-            return
+    def _advance_versions(self, scope: str) -> None:
+        """推进 scope 及全部等价 scope 的共享版本号（调用方持锁）。"""
         with _ROOT_VERSIONS_LOCK:
             self._versions[scope] = self._versions.get(scope, 0) + 1
             for key in list(self._versions):
@@ -321,10 +519,76 @@ class MemoryStore:
                     continue
                 if scope_equivalent(key, scope):
                     self._versions[key] = self._versions[key] + 1
+
+    @_synchronized
+    def _bump(self, scope: str) -> None:
+        """整清：推进版本并丢弃全部等价 scope 的条目/索引缓存。"""
+        scope = (scope or "").strip()
+        if not scope:
+            return
+        self._advance_versions(scope)
         for cache in (self._entries_cache, self._index_cache):
             for key in list(cache):
                 if key == scope or scope_equivalent(key, scope):
                     cache.pop(key, None)
+
+    def _equivalent_cached_keys(self, scope: str) -> list[str]:
+        keys: set[str] = set()
+        for cache in (self._entries_cache, self._index_cache):
+            for key in cache:
+                if key == scope or scope_equivalent(key, scope):
+                    keys.add(key)
+        return list(keys)
+
+    def _after_entry_write(self, scope: str, entry: Entry) -> None:
+        """写入/覆盖一条条目后的增量缓存更新（调用方持锁）。
+
+        推进共享版本号（管理页等按 version 失效的缓存照旧生效，其它 MemoryStore
+        实例因版本变化在下次读取时整载），但本实例的条目/索引缓存不再整清：
+        与写入 scope 精确同名的条目缓存桶按 id 替换/插入并重排，索引缓存丢弃后
+        按需从内存条目重建（不重读磁盘）；等价别名的缓存桶直接丢弃（同 id
+        优先级与本目录不同，交给下次按需读取，保证与整读结果一致）。
+        """
+        scope = (scope or "").strip()
+        if not scope:
+            return
+        keys = self._equivalent_cached_keys(scope)
+        old_versions = {key: self.version(key) for key in keys}
+        self._advance_versions(scope)
+        cached = self._entries_cache.get(scope)
+        if cached is not None and cached[0] == old_versions.get(scope):
+            updated = [item for item in cached[1] if item.id != entry.id]
+            updated.append(copy.deepcopy(entry))
+            updated.sort(key=self._sort_key)
+            self._entries_cache[scope] = (self.version(scope), updated)
+        else:
+            self._entries_cache.pop(scope, None)
+        self._index_cache.pop(scope, None)
+        for key in keys:
+            if key == scope:
+                continue
+            self._entries_cache.pop(key, None)
+            self._index_cache.pop(key, None)
+
+    def _after_entry_delete(self, scope: str, entry_id: str) -> None:
+        """删除条目后的增量缓存更新：所有等价缓存桶移除该 id（调用方持锁）。"""
+        scope = (scope or "").strip()
+        if not scope:
+            return
+        keys = set(self._equivalent_cached_keys(scope))
+        keys.add(scope)
+        old_versions = {key: self.version(key) for key in keys}
+        self._advance_versions(scope)
+        for key in keys:
+            cached = self._entries_cache.get(key)
+            if cached is not None and cached[0] == old_versions.get(key):
+                self._entries_cache[key] = (
+                    self.version(key),
+                    [item for item in cached[1] if item.id != entry_id],
+                )
+            else:
+                self._entries_cache.pop(key, None)
+            self._index_cache.pop(key, None)
 
     @_synchronized
     def invalidate(self, scope: str | None = None) -> None:
@@ -357,6 +621,21 @@ class MemoryStore:
         entry.path = str(path)
         return entry
 
+    @staticmethod
+    def _cache_entry_from_payload(payload: bytes, path: Path, scope: str) -> Entry | None:
+        """把刚写入的字节解码成「与整读磁盘完全一致」的缓存条目（时间精度等）。"""
+        try:
+            decoded = decode_entry(payload, strict=False)
+        except FrontmatterError:
+            return None
+        if decoded.kind not in KINDS:
+            return None
+        decoded.scope = scope
+        if not decoded.id:
+            decoded.id = path.stem
+        decoded.path = str(path)
+        return decoded
+
     def _walk(self, directory: Path, expected_kind: str, scope: str) -> list[Entry]:
         if not directory.is_dir():
             return []
@@ -378,8 +657,11 @@ class MemoryStore:
         actual_scopes = self.equivalent_scopes(scope)
         if not actual_scopes:
             return []
+        skipped_aliases = self._skipped_alias_scopes(scope, actual_scopes)
         merged: dict[str, tuple[int, Entry]] = {}
         for actual in actual_scopes:
+            if actual in skipped_aliases:
+                continue
             priority = 0 if actual == scope else 1
             scope_path = self.scope_path(actual)
             for sub, expected_kind in (
@@ -527,9 +809,11 @@ class MemoryStore:
                         entry.id,
                         exc,
                     )
-        _atomic_write(path, encode_entry(entry))
+        payload = encode_entry(entry)
+        _atomic_write(path, payload)
         entry.path = str(path)
-        self._bump(scope)
+        cached_entry = self._cache_entry_from_payload(payload, path, scope)
+        self._after_entry_write(scope, cached_entry or entry)
         if write_log:
             self._append_log(scope, entry)
         return entry
@@ -551,9 +835,11 @@ class MemoryStore:
             # 只用于决定 points/<day>/ 目录；不改写字段。
             entry.created_at = utc_now()
         path = self._entry_path(scope, entry)
-        _atomic_write(path, encode_entry(entry))
+        payload = encode_entry(entry)
+        _atomic_write(path, payload)
         entry.path = str(path)
-        self._bump(scope)
+        cached_entry = self._cache_entry_from_payload(payload, path, scope)
+        self._after_entry_write(scope, cached_entry or entry)
         return entry
 
     @_synchronized
@@ -654,8 +940,8 @@ class MemoryStore:
 
         - 实体：空 summary/content 沿用旧值；aliases/tags/keys 取并集；
           relations 追加去重；merged_into / review / pinned / archived /
-          复核维护字段全部保留；``created_at`` 不变。新实体超过 500 条时抛
-          ``EntityLimitError``。
+          复核维护字段全部保留；``created_at`` 不变。新实体在活跃实体
+          （不含归档/合并墓碑）达到 ``MAX_ENTITIES`` 时抛 ``EntityLimitError``。
         - 记忆点：稳定 ID 重跑覆盖同一文件；``created_at`` 按写入时间刷新
           （与旧数据一致），``points/<YYYYMMDD>/`` 取 ID 自带的日期。
         """
@@ -712,7 +998,9 @@ class MemoryStore:
                 entry.id = new_id()
             path = self.scope_path(scope) / "entities" / f"{entry.id}.md"
             if not path.exists():
-                if self._count_entities(scope) >= MAX_ENTITIES:
+                # 上限只约束活跃实体：归档 / 合并墓碑（merged_into）不占名额。
+                # 计数走条目缓存（按 version 缓存、写后增量维护），不逐个读文件。
+                if self._count_active_entities(scope, exclude_id=entry.id) >= MAX_ENTITIES:
                     raise EntityLimitError(
                         f"当前会话的实体档案已达上限 {MAX_ENTITIES}"
                     )
@@ -781,11 +1069,19 @@ class MemoryStore:
                 ",".join(dropped),
             )
 
-    def _count_entities(self, scope: str) -> int:
-        directory = self.scope_path(scope) / "entities"
-        if not directory.is_dir():
-            return 0
-        return sum(1 for path in directory.glob("*.md") if path.is_file())
+    def _count_active_entities(self, scope: str, exclude_id: str = "") -> int:
+        """活跃实体档案数（不含 archived / merged_into 墓碑）。
+
+        目录里归档墓碑不迁移也不改名，只在计数时按条目字段排除；走条目缓存，
+        避免每次新建实体都扫描/读取整个 entities 目录。
+        """
+        return sum(
+            1
+            for entry in self._cached_entries(scope)
+            if entry.kind == KIND_ENTITY
+            and entry.is_active()
+            and (not exclude_id or entry.id != exclude_id)
+        )
 
     @_synchronized
     def open(self, scope: str, entry_id: str) -> Entry | None:
@@ -1102,8 +1398,7 @@ class MemoryStore:
                             path.unlink()
                         except OSError:
                             pass
-            self._bump(actual)
-        self._bump(scope)
+        self._after_entry_delete(scope, entry.id)
 
     @_synchronized
     def revisions(self, scope: str, entry_id: str) -> list[str]:
@@ -1167,10 +1462,14 @@ class MemoryStore:
                     exc,
                 )
         _atomic_write(target_path, raw)
-        self._bump(scope)
         restored = self._read_file(target_path, scope)
-        if restored is not None:
+        if restored is not None and restored.id == entry.id:
             entry = restored
+            self._after_entry_write(scope, entry)
+        else:
+            if restored is not None:
+                entry = restored
+            self._bump(scope)
         return entry
 
     # ---------- 天标记 ----------

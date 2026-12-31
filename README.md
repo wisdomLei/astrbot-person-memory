@@ -7,12 +7,14 @@
   按会话/天落盘为 JSONL，媒体按 sha256 去重归档（可配置下载只有远端 URL 的媒体入库）；
   向 AI 注册只读归档查询工具并在 LLM 请求中注入近期撤回事件上下文；附带体积/磁盘护栏、
   跨插件读取契约与只读 Dashboard 管理页。不调用 LLM、不做摘要。
-- **[`memory_person`](plugins/memory_person/README.md)**（0.10.1）：长期记忆。读取 `message_archive`
+- **[`memory_person`](plugins/memory_person/README.md)**（0.10.3）：长期记忆。读取 `message_archive`
   的归档目录，每天离线抽取事实、合并实体档案、去重、关系边与证据复核（`corrected` 自动采纳
-  修正正文并保留 revision 可回滚；person 实体保持单强 key 不变量，避免跨账号混合）；
-  运行时 scope 默认使用与 UMO 解耦的稳定逻辑键（`scope_mode=canonical`）；提供按会话隔离的
-  `memory_search` / `memory_open` 工具、Dashboard 管理页与记忆星系（深空版界面、概览/聚焦/
-  聚类折叠/节点列表、人物轨道与记忆点分页、2D/3D 连续时间线播放、社区分区视图）。
+  修正正文并保留 revision 可回滚；person 实体保持单强 key 不变量，避免跨账号混合；实体上限
+  只约束活跃实体（归档/合并墓碑不占名额），写后增量更新缓存并跳过已迁移旧 scope 目录的
+  重复读取）；运行时 scope 默认使用与 UMO 解耦的稳定逻辑键（`scope_mode=canonical`）；
+  提供按会话隔离的 `memory_search` / `memory_open` 工具、Dashboard 管理页与记忆星系
+  （深空版界面、概览/聚焦/聚类折叠/节点列表、人物轨道与记忆点分页、2D/3D 连续时间线播放、
+  社区分区视图）。
 
 > **隐私与数据提示（重要）**
 >
@@ -57,6 +59,8 @@
 - 稳定逻辑 scope（默认 `scope_mode=canonical`）：群聊为 `<platform_id>:group:<群号>`、私聊为
   `<platform_id>:private:<用户ID>`，与 AstrBot `unique_session` 下的 UMO 变化解耦；旧 UMO
   数据按逻辑会话等价回退读取并幂等迁移，设 `scope_mode=umo` 可完全沿用旧行为。
+- 实体档案上限只约束活跃实体（归档/合并墓碑不占名额）；写操作增量更新条目缓存，完整迁移的
+  旧 scope 目录按内容指纹跳过重复读取，旧目录变化自动回退完整合并读取。
 - 检索打分与提示词引导参考作者本人项目 `wx-bot`；默认只提供工具与系统提示引导，不注入条目，
   可通过 `inject_count` / `inject_budget_chars` 开启受限注入。
 - Dashboard 管理页：scope 开关、搜索、筛选/分页、正文编辑、归档/恢复、永久删除、修订回滚、
@@ -121,7 +125,8 @@
 
 | `memory_person` | `message_archive` | 说明 |
 | --- | --- | --- |
-| 0.10.1 | 0.4.5 | 当前配套版本：深空管理页与记忆星系（人物轨道/分页/时间线播放）+ 每日提取防混合加固（person 单强 key 不变量）；接口、配置与数据格式不变 |
+| 0.10.3 | 0.4.5 | 当前配套版本：实体上限只约束活跃实体（归档/墓碑不占名额）+ 写后增量缓存 + 已迁移旧 scope 目录跳过重复读取；接口、配置与数据格式不变 |
+| 0.10.1 | 0.4.5 | 深空管理页与记忆星系（人物轨道/分页/时间线播放）+ 每日提取防混合加固（person 单强 key 不变量）；接口、配置与数据格式不变 |
 | 0.9.0 | 0.4.5 | 稳定逻辑 scope（`scope_mode=canonical`）、预览写操作持久化、后端/前端优化；读取 `messages/`、媒体 `archive_path`、`scope_names.json`；兼容 `raw_event` / `archive_event` 与旧记录 |
 | 0.8.0 | 0.4.4 | 稳定逻辑 scope 与 `message_archive` 远端媒体/群名/AI 工具/护栏/读取契约；不含 0.9.0 的后端优化与预览持久化 |
 | 0.7.0 | 0.2.1 | 星系交互优化与 2D 连续时间带（不含稳定逻辑 scope） |
@@ -211,7 +216,7 @@ Python 3.11 / 3.12 上运行两套 pytest 与泄露扫描，不依赖任何私�
 ## 已知限制
 
 - **耦合**：两个插件通过文件目录/字段契约协作，版本不匹配或手动改动归档格式可能导致读取失败；
-  当前配套版本为 `memory_person 0.10.1` ↔ `message_archive 0.4.5`。
+  当前配套版本为 `memory_person 0.10.3` ↔ `message_archive 0.4.5`。
 - **平台版本**：仅支持 AstrBot `>=4.30,<5`，并依赖其插件页 Web API、事件钩子与 LLM 工具接口。
 - **星系的前端依赖**：记忆星系依赖仓库内 vendor 的 three.js / 3d-force-graph（约 1.4 MB），
   不联网加载 CDN；全量大图（数千节点）建议使用默认概览，避免一次拉取完整图谱。

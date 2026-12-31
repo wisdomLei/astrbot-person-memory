@@ -125,7 +125,7 @@ plugins/memory_person/
 - 附件：读取 `attachments[i].archive_path`（归档内绝对路径）；旧记录缺该字段或为空串时回退
   组件原 `path` 仅作兼容，不保证原路径仍存在。`message_archive` 0.4.x 起不再代管
   `forward_records` 转发索引目录，本插件也不消费该目录。
-- 兼容版本：`memory_person 0.10.1` ↔ `message_archive 0.4.5`（以及更早的 0.2.x / 0.1.0
+- 兼容版本：`memory_person 0.10.3` ↔ `message_archive 0.4.5`（以及更早的 0.2.x / 0.1.0
   归档记录：缺 `attachments` / `archive_*` / `group_name` / `raw_event` / `archive_event`
   字段时正常降级）。
 
@@ -165,6 +165,12 @@ plugins/memory_person/
   只按精确相等匹配（含 QQ 数字号），无 `subject_id` 只挂无强 key 的实体且不继承 `subject_id`；
   写入与合并前统一清洗 person 的 keys/aliases，保证单强 key 不变量，冲突强 key 会被丢弃并
   记录 warning。
+- 0.10.2：实体档案上限（500）只约束活跃实体，归档与合并墓碑不占名额；计数走条目缓存，
+  不逐个读文件；不迁移或改名历史归档/墓碑文件，兼容既有目录布局与管理页/图谱计数。
+- 0.10.3：写后增量缓存：写入/覆盖/删除/恢复修订后按条目增量更新内存缓存并推进共享版本号，
+  索引缓存按需从内存条目重建（不重读磁盘）；旧 scope 目录完整迁移到稳定逻辑键目录后写
+  `.legacy-migrated.json` 内容指纹标记，指纹未变时读取与重复迁移都跳过旧目录，
+  旧目录增删改或目标条目减少自动回退完整合并读取（旧 UMO 键读取保持原有优先级）。
 
 ## 配置项
 
@@ -237,7 +243,9 @@ UMO 解耦：
 - 旧 UMO / unique_session UMO / 旧的 bare 群号 / `legacy:` scope 通过
   `scope_equivalent` 等价匹配读取，无需手动改数据即可读到旧记忆；
 - 插件启动时对所有旧 scope 做**幂等迁移**（只复制到稳定键目录，目标已存在
-  则跳过，绝不删除旧目录、不覆盖新数据）；迁移失败也不影响回退读取；
+  则跳过，绝不删除旧目录、不覆盖新数据）；迁移失败也不影响回退读取；完整迁移后在
+  稳定键目录写 `.legacy-migrated.json` 内容指纹标记，旧目录内容未变时读取跳过重复
+  扫描，旧目录增删改或目标条目减少自动回退完整合并读取；
 - 管理页与记忆星系按逻辑会话归并行，行/目录项带 `aliases`（含旧 UMO 与稳定
   键），按任一写法请求都能匹配到同一行；`message_archive` 的群名索引与
   `scope_map` 正反向映射同样按逻辑会话匹配；
@@ -506,6 +514,9 @@ unique_session / 稳定键等价匹配、新旧数据共存同 ID 优先、迁�
 预览写操作持久化（覆盖层隔离、TTL、损坏降级、快照只读）、页内对话框回归、
 前端性能约束（星系按需加载 3D、渲染与交互）；person 实体单强 key 不变量与每日提取防混合加固
 （`subject_id` 精确挂档、别名过滤、写入/合并清洗，见 `tests/test_digest_hardening.py`）；
+实体上限（活跃计数、归档/墓碑不占名额、墓碑链与管理页/图谱计数）与增量缓存（写/覆盖/删除/
+合并/等价 scope 与整读逐字段对照、旧目录迁移后跳过重复读取及回退，见 `tests/test_entity_limit.py`、
+`tests/test_store_incremental_cache.py`）；
 插件加载与工具调用。测试数据全部为合成值。
 
 ## 设计说明
