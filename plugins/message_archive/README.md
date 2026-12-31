@@ -87,6 +87,9 @@ plugins/message_archive/
 
 ### 标准事件优先 + 通用 `raw_event` 透传
 
+- `capture_inbound` 注册为 `priority=1000`，保证在其它插件 handler 之前执行：其它插件
+  可能在命令 handler 里调用 `event.stop_event()`，AstrBot 随后会跳过同一事件上排在
+  后面的 handler；不提前采集的话，这类命令消息本身不会进入归档。
 - 入站仍优先把 AstrBot 标准 `event.message_obj.message` 消息链渲染成文本/附件/`types`，
   字段与旧 `memory_person` 副本兼容。
 - 同时从 `event.message_obj.raw_message`（缺失时回退 `event.raw_message`）取原始事件，

@@ -88,10 +88,23 @@ def test_metadata_and_schema_are_valid():
     yaml = pytest.importorskip("yaml")
     metadata = yaml.safe_load((plugin_root / "metadata.yaml").read_text(encoding="utf-8"))
     assert metadata["name"] == "message_archive"
-    assert metadata["version"] == "0.4.5"
+    assert metadata["version"] == "0.4.6"
     assert metadata["astrbot_version"] == ">=4.30,<5"
     assert metadata["desc"]
     assert "不调用 LLM" in metadata["desc"] or "不调 LLM" in metadata["desc"]
+
+
+@requires_astrbot
+def test_capture_inbound_runs_before_stop_event_handlers():
+    load_plugin_main()  # 按路径加载插件入口时注册 handler
+    from astrbot.core.star.star_handler import EventType, star_handlers_registry
+
+    handlers = star_handlers_registry.get_handlers_by_event_type(
+        EventType.AdapterMessageEvent
+    )
+    capture = next(h for h in handlers if h.handler_name == "capture_inbound")
+    # 其它插件可能 stop_event()；归档采集必须排在最前面。
+    assert capture.extras_configs.get("priority", 0) >= 1000
 
 
 @requires_astrbot

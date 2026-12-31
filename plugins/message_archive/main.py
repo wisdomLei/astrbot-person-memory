@@ -397,9 +397,14 @@ class MessageArchivePlugin(Star):
         async with self._capture_lock_obj():
             return await asyncio.to_thread(builder, event)
 
-    @filter.event_message_type(filter.EventMessageType.ALL)
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=1000)
     async def capture_inbound(self, event: AstrMessageEvent) -> None:
-        """把收到的每条消息（含事件通知）追加到归档；不改写事件。"""
+        """把收到的每条消息（含事件通知）追加到归档；不改写事件。
+
+        ``priority=1000`` 保证采集先于其它插件（例如命令处理插件）
+        执行：后者可能调用 ``event.stop_event()``，AstrBot 会因此跳过后续
+        handler，导致命令消息本身没被归档。
+        """
         if not self._capture_ready():
             return
         try:

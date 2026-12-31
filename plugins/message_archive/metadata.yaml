@@ -1,6 +1,6 @@
 name: message_archive
 author: alei
-version: "0.4.5"
+version: "0.4.6"
 desc: 平台中立的 AstrBot 消息归档：监听所有入站事件（含空消息链但原始事件非空的通知）与机器人出站回复，按 scope/天写入 JSONL（含通用有界脱敏 raw_event、可选 archive_event、群名与 scope_names 索引），媒体按 sha256 复制入库，向 AI 提供只读归档查询工具（含图片返回）并在 LLM 请求中注入近期撤回事件提示，并提供只读查询约定、一致性校验与可选保留策略；不调用 LLM，不做摘要。
 display_name: 消息归档
 short_desc: 全量消息与附件归档（只落盘，不调 LLM）
